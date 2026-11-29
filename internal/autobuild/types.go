@@ -2,8 +2,21 @@ package autobuild
 
 import (
 	"context"
+	"errors"
 	"time"
+
+	"github.com/controlado/lol-autobuild/internal/autobuild/domain"
 )
+
+const (
+	RecommendationSourceGeneral         = "general"
+	RecommendationSourceMatchup         = "matchup"
+	RecommendationSourceGeneralFallback = "general_fallback"
+)
+
+const MatchupFallbackWarning = "matchup recommendation unavailable; falling back to general build"
+
+var ErrSelectionChanged = errors.New("champ select changed during sync")
 
 type Service interface {
 	EnsureCoachlessAuth(ctx context.Context) error
@@ -41,17 +54,21 @@ type SyncRequest struct {
 	KeepFlash   bool
 
 	DryRun bool
+
+	BeforeApply func(context.Context, domain.DetectedSelection) error
 }
 
 type SyncResult struct {
-	DetectedChampionID   int
-	DetectedChampionName string
-	DetectedPosition     string
-	DetectedQueueID      int
-	ItemSetApplied       bool
-	RunePageApplied      bool
-	SpellsApplied        bool
-	Warnings             []string
+	DetectedChampionID     int
+	DetectedChampionName   string
+	DetectedPosition       string
+	DetectedQueueID        int
+	RecommendationSource   string
+	MatchupChampionID      int
+	ItemSetApplied         bool
+	RunePageApplied        bool
+	SpellsApplied          bool
+	Warnings               []string
 }
 
 type WatchRequest struct {
@@ -61,6 +78,9 @@ type WatchRequest struct {
 	LeagueTierPreset           string
 	Regions                    []int
 	SelectedMatchupChampionIDs func() []int
+	SelectionChanges           <-chan uint64
+	RunSync                    func(context.Context, WatchSyncRequest) (SyncResult, uint64, error)
+	OnSessionChange            func(domain.ChampSelectIdentity, uint64)
 
 	ApplyItems  bool
 	ApplyRunes  bool
@@ -74,11 +94,18 @@ type WatchRequest struct {
 	OnNotice func(WatchNotice)
 }
 
+type WatchSyncRequest struct {
+	Trigger           WatchTrigger
+	SelectionRevision uint64
+	SessionGeneration uint64
+}
+
 type WatchTrigger string
 
 const (
-	WatchTriggerEvent    WatchTrigger = "event"
-	WatchTriggerSnapshot WatchTrigger = "snapshot"
+	WatchTriggerEvent     WatchTrigger = "event"
+	WatchTriggerSnapshot  WatchTrigger = "snapshot"
+	WatchTriggerSelection WatchTrigger = "selection"
 )
 
 type WatchCycle struct {

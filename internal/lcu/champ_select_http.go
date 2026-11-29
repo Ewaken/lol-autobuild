@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"net/http"
 	"slices"
+
+	"github.com/controlado/lol-autobuild/internal/autobuild/domain"
 )
 
 func (c *Client) fetchChampSelectSession(ctx context.Context, info connectionInfo) (champSelectSession, error) {
@@ -20,15 +22,15 @@ func (c *Client) fetchChampSelectSession(ctx context.Context, info connectionInf
 	return session, nil
 }
 
-func (c *Client) fetchChampSelectSessionEventData(ctx context.Context, info connectionInfo) (json.RawMessage, error) {
+func (c *Client) fetchChampSelectSnapshot(ctx context.Context, info connectionInfo) (json.RawMessage, domain.SnapshotState, error) {
 	raw, err := doJSON[json.RawMessage](ctx, c, info, http.MethodGet, champSelectSessionPath, nil)
 	if err != nil {
 		if errors.Is(err, errHTTPNotFound) {
-			return nil, ErrChampSelectUnavailable
+			return nil, domain.SnapshotAbsent, ErrChampSelectUnavailable
 		}
-		return nil, fmt.Errorf("%w: %v", ErrChampSelectUnavailable, err)
+		return nil, domain.SnapshotUnknown, fmt.Errorf("%w: %v", ErrChampSelectUnavailable, err)
 	}
-	return slices.Clone(raw), nil
+	return slices.Clone(raw), domain.SnapshotPresent, nil
 }
 
 func (c *Client) patchSelectionSpells(ctx context.Context, info connectionInfo, spell1ID int, spell2ID int) error {

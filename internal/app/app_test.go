@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -452,12 +453,23 @@ func TestStateReadsChampSelectAndSelectionStaysInMemory(t *testing.T) {
 		t.Fatalf("selected ids = %+v, want empty", state.ChampSelect.SelectedEnemyChampionIDs)
 	}
 
-	selection := app.SetEnemyChampionSelection(context.Background(), []int{30, 20, 20, 999, 10})
-	if !slices.Equal(selection.SelectedEnemyChampionIDs, []int{10, 20, 30}) {
-		t.Fatalf("selected ids = %+v, want LCU order [10 20 30]", selection.SelectedEnemyChampionIDs)
+	selection, message := app.SetEnemyChampionSelection(context.Background(), []int{20})
+	if !message.Empty() {
+		t.Fatalf("SetEnemyChampionSelection() message = %q, want empty", message.Text)
+	}
+	if !slices.Equal(selection.SelectedEnemyChampionIDs, []int{20}) {
+		t.Fatalf("selected ids = %+v, want [20]", selection.SelectedEnemyChampionIDs)
 	}
 	if store.saveCount() != 0 {
 		t.Fatalf("config saves = %d, want 0", store.saveCount())
+	}
+
+	selection, message = app.SetEnemyChampionSelection(context.Background(), []int{})
+	if !message.Empty() {
+		t.Fatalf("deselect message = %q, want empty", message.Text)
+	}
+	if len(selection.SelectedEnemyChampionIDs) != 0 {
+		t.Fatalf("selected ids after deselect = %+v, want empty", selection.SelectedEnemyChampionIDs)
 	}
 
 	champSelectState = domain.ChampSelectState{
@@ -467,6 +479,76 @@ func TestStateReadsChampSelectAndSelectionStaysInMemory(t *testing.T) {
 	state = app.State(context.Background())
 	if len(state.ChampSelect.SelectedEnemyChampionIDs) != 0 {
 		t.Fatalf("selected ids after new session = %+v, want empty", state.ChampSelect.SelectedEnemyChampionIDs)
+	}
+}
+
+func TestEnemySelectionValidation(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig()
+	cfg.Settings.LCUEnabled = true
+	champSelectState := domain.ChampSelectState{
+		SessionKey:     "game:1",
+		EnemyChampions: []domain.ChampionRef{{ID: 10, Name: "Kayle"}, {ID: 20, Name: "Nunu & Willump"}},
+	}
+	app := newTestApp(t, testAppOptions{
+		cfg: cfg,
+		champSelect: func(context.Context, RuntimeConfig) (domain.ChampSelectState, error) {
+			return champSelectState, nil
+		},
+	})
+	_ = app.State(context.Background())
+
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{20}); !message.Empty() {
+		t.Fatalf("valid selection message = %q, want empty", message.Text)
+	}
+
+	tests := []struct {
+		name string
+		ids  []int
+	}{
+		{name: "two champions", ids: []int{10, 20}},
+		{name: "zero id", ids: []int{0}},
+		{name: "negative id", ids: []int{-1}},
+		{name: "not in roster", ids: []int{222}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			state, message := app.SetEnemyChampionSelection(context.Background(), tt.ids)
+			if message.Code != MessageCodeEnemySelectionInvalid {
+				t.Fatalf("message = %+v, want %q", message, MessageCodeEnemySelectionInvalid)
+			}
+			if !slices.Equal(state.SelectedEnemyChampionIDs, []int{20}) {
+				t.Fatalf("selected ids = %+v, want previous [20]", state.SelectedEnemyChampionIDs)
+			}
+		})
+	}
+
+	state, message := app.SetEnemyChampionSelection(context.Background(), []int{10})
+	if !message.Empty() || !slices.Equal(state.SelectedEnemyChampionIDs, []int{10}) {
+		t.Fatalf("replacement = %+v / %+v, want [10]", state.SelectedEnemyChampionIDs, message)
+	}
+}
+
+func TestEnemySelectionRequiresVerifiableRoster(t *testing.T) {
+	t.Parallel()
+
+	cfg := testConfig()
+	cfg.Settings.LCUEnabled = true
+	app := newTestApp(t, testAppOptions{
+		cfg: cfg,
+		champSelect: func(context.Context, RuntimeConfig) (domain.ChampSelectState, error) {
+			return domain.ChampSelectState{}, errors.New("champ select unavailable")
+		},
+	})
+
+	state, message := app.SetEnemyChampionSelection(context.Background(), []int{20})
+	if message.Code != MessageCodeEnemySelectionInvalid {
+		t.Fatalf("message = %+v, want %q", message, MessageCodeEnemySelectionInvalid)
+	}
+	if len(state.SelectedEnemyChampionIDs) != 0 {
+		t.Fatalf("selected ids = %+v, want empty", state.SelectedEnemyChampionIDs)
 	}
 }
 
@@ -574,7 +656,10 @@ func TestSetEnemyChampionSelectionKeepsCachedRosterWhenRefreshFails(t *testing.T
 	}
 
 	champSelectErr = errors.New("champ select refresh failed")
-	selection := app.SetEnemyChampionSelection(context.Background(), []int{20})
+	selection, message := app.SetEnemyChampionSelection(context.Background(), []int{20})
+	if !message.Empty() {
+		t.Fatalf("SetEnemyChampionSelection() message = %+v, want empty", message)
+	}
 	if !slices.Equal(selection.SelectedEnemyChampionIDs, []int{20}) {
 		t.Fatalf("selected ids = %+v, want [20]", selection.SelectedEnemyChampionIDs)
 	}
@@ -665,15 +750,18 @@ func TestRunSyncDropsSelectedEnemyChampionIDsWhenLCUDisabled(t *testing.T) {
 }
 
 func TestSyncSummaryMapsKnownWarningsToMessageDescriptors(t *testing.T) {
+	fallback := autobuild.MatchupFallbackWarning + ": no stats"
 	summary := syncSummaryFromResult(autobuild.SyncResult{
 		Warnings: []string{
 			autobuild.RunePageLimitReachedWarning,
+			fallback,
 			"low sample",
 		},
 	})
 
 	wantWarnings := []MessageDescriptor{
 		{Key: MessageCodeSyncRunePageLimitReached, Fallback: autobuild.RunePageLimitReachedWarning},
+		{Key: MessageCodeSyncMatchupFallback, Fallback: fallback},
 		{Fallback: "low sample"},
 	}
 	if !slices.Equal(summary.Warnings, wantWarnings) {
@@ -1162,6 +1250,484 @@ func TestStartWatcherLifecycle(t *testing.T) {
 	waitForSignal(t, watchStopped, "watch stop")
 }
 
+func TestEnemySelectionWatchTriggers(t *testing.T) {
+	cfg := testConfig()
+	cfg.Settings.LCUEnabled = true
+
+	var rosterMu sync.Mutex
+	champSelectState := domain.ChampSelectState{
+		SessionKey: "game:1",
+		Identity:   domain.ChampSelectIdentity{GameID: "1"},
+		EnemyChampions: []domain.ChampionRef{
+			{ID: 10, Name: "Kayle"},
+			{ID: 20, Name: "Nunu & Willump"},
+		},
+	}
+	setRoster := func(champions ...domain.ChampionRef) {
+		rosterMu.Lock()
+		champSelectState.EnemyChampions = champions
+		rosterMu.Unlock()
+	}
+	provider := func(context.Context, RuntimeConfig) (domain.ChampSelectState, error) {
+		rosterMu.Lock()
+		defer rosterMu.Unlock()
+		return champSelectState, nil
+	}
+
+	svc := newStubService()
+	watchStopped := make(chan struct{})
+	svc.watchFn = func(ctx context.Context, _ autobuild.WatchRequest) error {
+		<-ctx.Done()
+		close(watchStopped)
+		return nil
+	}
+
+	app := newTestApp(t, testAppOptions{
+		cfg:         cfg,
+		champSelect: provider,
+		serviceFactory: func(RuntimeConfig) (autobuild.Service, error) {
+			return svc, nil
+		},
+	})
+
+	// No watcher means no automation, even for explicit selections.
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{10}); !message.Empty() {
+		t.Fatalf("SetEnemyChampionSelection() message = %q, want empty", message.Text)
+	}
+	if app.selectionChanges != nil {
+		t.Fatal("selection changes channel should be nil while the watcher is stopped")
+	}
+	if svc.syncCallCount() != 0 {
+		t.Fatalf("sync calls = %d, want 0", svc.syncCallCount())
+	}
+
+	if _, message := app.StartWatcher(context.Background()); !message.Empty() {
+		t.Fatalf("StartWatcher() message = %q, want empty", message.Text)
+	}
+	call := waitForWatchCall(t, svc)
+	if call.req.SelectionChanges == nil {
+		t.Fatal("watcher SelectionChanges channel should not be nil")
+	}
+
+	assertNoSelectionChange(t, call.req.SelectionChanges)
+
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{20}); !message.Empty() {
+		t.Fatalf("replace selection message = %q, want empty", message.Text)
+	}
+	replaced := waitForSelectionChange(t, call.req.SelectionChanges)
+
+	// Periodic refresh and the same explicit choice must not publish again.
+	_ = app.State(context.Background())
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{20}); !message.Empty() {
+		t.Fatalf("same selection message = %q, want empty", message.Text)
+	}
+	assertNoSelectionChange(t, call.req.SelectionChanges)
+
+	// Rapid changes coalesce to the latest revision in the bounded channel.
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{10}); !message.Empty() {
+		t.Fatalf("select 10 message = %q, want empty", message.Text)
+	}
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{20}); !message.Empty() {
+		t.Fatalf("select 20 message = %q, want empty", message.Text)
+	}
+	latest := waitForSelectionChange(t, call.req.SelectionChanges)
+	if latest <= replaced {
+		t.Fatalf("latest revision = %d, want > %d", latest, replaced)
+	}
+	assertNoSelectionChange(t, call.req.SelectionChanges)
+
+	// Deselect is an explicit change too.
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{}); !message.Empty() {
+		t.Fatalf("deselect message = %q, want empty", message.Text)
+	}
+	deselected := waitForSelectionChange(t, call.req.SelectionChanges)
+	if deselected <= latest {
+		t.Fatalf("deselected revision = %d, want > %d", deselected, latest)
+	}
+
+	// A missing champion keeps the explicit choice and reports an error.
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{10}); !message.Empty() {
+		t.Fatalf("select 10 message = %q, want empty", message.Text)
+	}
+	_ = waitForSelectionChange(t, call.req.SelectionChanges)
+	setRoster(domain.ChampionRef{ID: 20, Name: "Nunu & Willump"})
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{10}); message.Code != MessageCodeEnemySelectionInvalid {
+		t.Fatalf("missing champion message = %+v, want %q", message, MessageCodeEnemySelectionInvalid)
+	}
+	if got := app.State(context.Background()).ChampSelect.SelectedEnemyChampionIDs; !slices.Equal(got, []int{10}) {
+		t.Fatalf("selection after missing champion = %+v, want [10]", got)
+	}
+	assertNoSelectionChange(t, call.req.SelectionChanges)
+	setRoster(
+		domain.ChampionRef{ID: 10, Name: "Kayle"},
+		domain.ChampionRef{ID: 20, Name: "Nunu & Willump"},
+	)
+
+	app.StopWatcher(context.Background())
+	waitForSignal(t, watchStopped, "watch stop")
+
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{20}); !message.Empty() {
+		t.Fatalf("selection after stop message = %q, want empty", message.Text)
+	}
+	assertNoSelectionChange(t, call.req.SelectionChanges)
+}
+
+func TestManualAndWatcherSyncAreSerialized(t *testing.T) {
+	identity := domain.ChampSelectIdentity{GameID: "1"}
+
+	t.Run("manual sync while watcher writes", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Settings.LCUEnabled = true
+		svc := newStubService()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		svc.syncFn = func(context.Context, autobuild.SyncRequest) (autobuild.SyncResult, error) {
+			close(started)
+			<-release
+			return autobuild.SyncResult{}, nil
+		}
+		app, call := startTestWatcher(t, cfg, svc)
+		defer stopTestWatcher(t, app)
+
+		call.req.OnSessionChange(identity, 1)
+		watcherDone := make(chan error, 1)
+		go func() {
+			_, _, err := call.req.RunSync(context.Background(), autobuild.WatchSyncRequest{SessionGeneration: 1})
+			watcherDone <- err
+		}()
+		waitForSignal(t, started, "watcher sync start")
+
+		if _, message := app.RunSync(context.Background()); message.Code != MessageCodeSyncAlreadyRunning {
+			t.Fatalf("manual RunSync() message = %+v, want %q", message, MessageCodeSyncAlreadyRunning)
+		}
+
+		close(release)
+		if err := <-watcherDone; err != nil {
+			t.Fatalf("watcher RunSync() error = %v", err)
+		}
+		if svc.syncCallCount() != 1 {
+			t.Fatalf("sync calls = %d, want 1", svc.syncCallCount())
+		}
+	})
+
+	t.Run("watcher waits and uses latest selection", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Settings.LCUEnabled = true
+		var rosterMu sync.Mutex
+		champSelectState := domain.ChampSelectState{
+			SessionKey:     "game:1",
+			Identity:       identity,
+			EnemyChampions: []domain.ChampionRef{{ID: 10, Name: "Kayle"}, {ID: 20, Name: "Nunu & Willump"}},
+		}
+		provider := func(context.Context, RuntimeConfig) (domain.ChampSelectState, error) {
+			rosterMu.Lock()
+			defer rosterMu.Unlock()
+			return champSelectState, nil
+		}
+
+		svc := newStubService()
+		watchStopped := make(chan struct{})
+		svc.watchFn = func(ctx context.Context, _ autobuild.WatchRequest) error {
+			<-ctx.Done()
+			close(watchStopped)
+			return nil
+		}
+		started := make(chan autobuild.SyncRequest, 2)
+		release := make(chan struct{})
+		var active, maxActive int32
+		svc.syncFn = func(ctx context.Context, req autobuild.SyncRequest) (autobuild.SyncResult, error) {
+			n := atomic.AddInt32(&active, 1)
+			for {
+				current := atomic.LoadInt32(&maxActive)
+				if n <= current || atomic.CompareAndSwapInt32(&maxActive, current, n) {
+					break
+				}
+			}
+			started <- req
+			if req.MatchupChampionIDs[0] == 10 {
+				<-release
+			}
+			atomic.AddInt32(&active, -1)
+			return autobuild.SyncResult{}, nil
+		}
+
+		app := newTestApp(t, testAppOptions{
+			cfg:         cfg,
+			champSelect: provider,
+			serviceFactory: func(RuntimeConfig) (autobuild.Service, error) {
+				return svc, nil
+			},
+		})
+		if _, message := app.SetEnemyChampionSelection(context.Background(), []int{10}); !message.Empty() {
+			t.Fatalf("select 10 message = %q, want empty", message.Text)
+		}
+		if _, message := app.StartWatcher(context.Background()); !message.Empty() {
+			t.Fatalf("StartWatcher() message = %q, want empty", message.Text)
+		}
+		call := waitForWatchCall(t, svc)
+		call.req.OnSessionChange(identity, 1)
+
+		manualDone := make(chan UserMessage, 1)
+		go func() {
+			_, message := app.RunSync(context.Background())
+			manualDone <- message
+		}()
+		first := <-started
+		if !slices.Equal(first.MatchupChampionIDs, []int{10}) {
+			t.Fatalf("first sync matchup = %+v, want [10]", first.MatchupChampionIDs)
+		}
+
+		if _, message := app.SetEnemyChampionSelection(context.Background(), []int{20}); !message.Empty() {
+			t.Fatalf("replace selection message = %q, want empty", message.Text)
+		}
+		watcherDone := make(chan error, 1)
+		go func() {
+			_, _, err := call.req.RunSync(context.Background(), autobuild.WatchSyncRequest{SessionGeneration: 1})
+			watcherDone <- err
+		}()
+
+		close(release)
+		if message := <-manualDone; !message.Empty() {
+			t.Fatalf("manual RunSync() message = %q, want empty", message.Text)
+		}
+		if err := <-watcherDone; err != nil {
+			t.Fatalf("watcher RunSync() error = %v", err)
+		}
+		second := <-started
+		if !slices.Equal(second.MatchupChampionIDs, []int{20}) {
+			t.Fatalf("second sync matchup = %+v, want [20]", second.MatchupChampionIDs)
+		}
+		if got := atomic.LoadInt32(&maxActive); got != 1 {
+			t.Fatalf("max concurrent syncs = %d, want 1", got)
+		}
+		stopTestWatcher(t, app)
+		waitForSignal(t, watchStopped, "watch stop")
+	})
+
+	t.Run("stop cancels waiting watcher", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Settings.LCUEnabled = true
+		svc := newStubService()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		svc.syncFn = func(context.Context, autobuild.SyncRequest) (autobuild.SyncResult, error) {
+			close(started)
+			<-release
+			return autobuild.SyncResult{}, nil
+		}
+		app, call := startTestWatcher(t, cfg, svc)
+		call.req.OnSessionChange(identity, 1)
+
+		manualDone := make(chan struct{})
+		go func() {
+			app.RunSync(context.Background())
+			close(manualDone)
+		}()
+		waitForSignal(t, started, "manual sync start")
+
+		watcherDone := make(chan error, 1)
+		go func() {
+			_, _, err := call.req.RunSync(call.ctx, autobuild.WatchSyncRequest{SessionGeneration: 1})
+			watcherDone <- err
+		}()
+		app.StopWatcher(context.Background())
+		select {
+		case err := <-watcherDone:
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("waiting watcher error = %v, want context.Canceled", err)
+			}
+		case <-time.After(testTimeout):
+			t.Fatal("timed out waiting for canceled watcher")
+		}
+
+		close(release)
+		waitForSignal(t, manualDone, "manual sync finish")
+	})
+
+	t.Run("stale selection interrupts before apply", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Settings.LCUEnabled = true
+		svc := newStubService()
+		started := make(chan struct{})
+		release := make(chan struct{})
+		svc.syncFn = func(ctx context.Context, req autobuild.SyncRequest) (autobuild.SyncResult, error) {
+			close(started)
+			<-release
+			if req.BeforeApply == nil {
+				t.Fatal("BeforeApply should be set")
+			}
+			return autobuild.SyncResult{}, req.BeforeApply(ctx, domain.DetectedSelection{Identity: identity})
+		}
+		app, call := startTestWatcher(t, cfg, svc)
+		defer stopTestWatcher(t, app)
+		call.req.OnSessionChange(identity, 1)
+
+		if _, message := app.SetEnemyChampionSelection(context.Background(), []int{10}); !message.Empty() {
+			t.Fatalf("select 10 message = %q, want empty", message.Text)
+		}
+		watcherDone := make(chan error, 1)
+		go func() {
+			_, _, err := call.req.RunSync(context.Background(), autobuild.WatchSyncRequest{SessionGeneration: 1})
+			watcherDone <- err
+		}()
+		waitForSignal(t, started, "watcher sync start")
+		if _, message := app.SetEnemyChampionSelection(context.Background(), []int{20}); !message.Empty() {
+			t.Fatalf("select 20 message = %q, want empty", message.Text)
+		}
+		close(release)
+		if err := <-watcherDone; !errors.Is(err, autobuild.ErrSelectionChanged) {
+			t.Fatalf("watcher RunSync() error = %v, want ErrSelectionChanged", err)
+		}
+	})
+
+	t.Run("session change cancels stale generation", func(t *testing.T) {
+		cfg := testConfig()
+		cfg.Settings.LCUEnabled = true
+		svc := newStubService()
+		app, call := startTestWatcher(t, cfg, svc)
+		defer stopTestWatcher(t, app)
+		call.req.OnSessionChange(identity, 1)
+		if _, message := app.SetEnemyChampionSelection(context.Background(), []int{10}); !message.Empty() {
+			t.Fatalf("select message = %q, want empty", message.Text)
+		}
+
+		call.req.OnSessionChange(domain.ChampSelectIdentity{GameID: "2"}, 2)
+		_, _, err := call.req.RunSync(context.Background(), autobuild.WatchSyncRequest{SessionGeneration: 1})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("stale generation error = %v, want context.Canceled", err)
+		}
+		if svc.syncCallCount() != 0 {
+			t.Fatalf("sync calls = %d, want 0", svc.syncCallCount())
+		}
+		if got := app.State(context.Background()).ChampSelect.SelectedEnemyChampionIDs; len(got) != 0 {
+			t.Fatalf("selection after session change = %+v, want empty", got)
+		}
+	})
+}
+
+func TestSelectionSessionPromotion(t *testing.T) {
+	cfg := testConfig()
+	cfg.Settings.LCUEnabled = true
+	svc := newStubService()
+	app, call := startTestWatcher(t, cfg, svc)
+	defer stopTestWatcher(t, app)
+
+	fingerprint := domain.ChampSelectIdentity{Fingerprint: "queue:420:local:1:my:1,:their:2,"}
+	gameIdentity := domain.ChampSelectIdentity{GameID: "123", Fingerprint: fingerprint.Fingerprint}
+
+	call.req.OnSessionChange(fingerprint, 1)
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{10}); !message.Empty() {
+		t.Fatalf("select message = %q, want empty", message.Text)
+	}
+	_ = waitForSelectionChange(t, call.req.SelectionChanges)
+
+	call.req.OnSessionChange(gameIdentity, 2)
+	if got := app.State(context.Background()).ChampSelect.SelectedEnemyChampionIDs; !slices.Equal(got, []int{10}) {
+		t.Fatalf("selection after game id promotion = %+v, want [10]", got)
+	}
+	assertNoSelectionChange(t, call.req.SelectionChanges)
+
+	// A stale lifecycle callback must not erase a newer selection.
+	call.req.OnSessionChange(fingerprint, 1)
+	if got := app.State(context.Background()).ChampSelect.SelectedEnemyChampionIDs; !slices.Equal(got, []int{10}) {
+		t.Fatalf("selection after stale callback = %+v, want [10]", got)
+	}
+
+	newSession := domain.ChampSelectIdentity{Fingerprint: "queue:420:local:1:my:1,:their:3,"}
+	call.req.OnSessionChange(newSession, 3)
+	if got := app.State(context.Background()).ChampSelect.SelectedEnemyChampionIDs; len(got) != 0 {
+		t.Fatalf("selection after new session = %+v, want empty", got)
+	}
+	assertNoSelectionChange(t, call.req.SelectionChanges)
+
+	if _, message := app.SetEnemyChampionSelection(context.Background(), []int{10}); !message.Empty() {
+		t.Fatalf("select after new session message = %q, want empty", message.Text)
+	}
+	_ = waitForSelectionChange(t, call.req.SelectionChanges)
+	call.req.OnSessionChange(gameIdentity, 2)
+	if got := app.State(context.Background()).ChampSelect.SelectedEnemyChampionIDs; !slices.Equal(got, []int{10}) {
+		t.Fatalf("selection after late stale callback = %+v, want [10]", got)
+	}
+}
+
+func TestWatchCycleKeepsPartialResult(t *testing.T) {
+	cfg := testConfig()
+	svc := newStubService()
+	app, call := startTestWatcher(t, cfg, svc)
+	defer stopTestWatcher(t, app)
+
+	want := autobuild.SyncResult{
+		DetectedChampionID: 145,
+		RunePageApplied:    true,
+		Warnings:           []string{autobuild.MatchupFallbackWarning + ": no stats"},
+	}
+	call.req.OnCycle(autobuild.WatchCycle{
+		Result: &want,
+		Err:    errors.New("champ select changed during sync"),
+	})
+
+	state := app.State(context.Background())
+	assertSyncResultEqual(t, state.LastSync, &want)
+	assertMessageDescriptor(t, state.LastError, "", "champ select changed during sync")
+}
+
+func startTestWatcher(t *testing.T, cfg RuntimeConfig, svc *stubService) (*App, watchCall) {
+	t.Helper()
+	watchStopped := make(chan struct{})
+	svc.watchFn = func(ctx context.Context, _ autobuild.WatchRequest) error {
+		<-ctx.Done()
+		close(watchStopped)
+		return nil
+	}
+	app := newTestApp(t, testAppOptions{
+		cfg: cfg,
+		champSelect: func(context.Context, RuntimeConfig) (domain.ChampSelectState, error) {
+			return domain.ChampSelectState{
+				SessionKey:     "game:1",
+				Identity:       domain.ChampSelectIdentity{GameID: "1"},
+				EnemyChampions: []domain.ChampionRef{{ID: 10, Name: "Kayle"}, {ID: 20, Name: "Nunu & Willump"}},
+			}, nil
+		},
+		serviceFactory: func(RuntimeConfig) (autobuild.Service, error) {
+			return svc, nil
+		},
+	})
+	if _, message := app.StartWatcher(context.Background()); !message.Empty() {
+		t.Fatalf("StartWatcher() message = %q, want empty", message.Text)
+	}
+	call := waitForWatchCall(t, svc)
+	t.Cleanup(func() {
+		app.StopWatcher(context.Background())
+		waitForSignal(t, watchStopped, "watch stop")
+	})
+	return app, call
+}
+
+func stopTestWatcher(t *testing.T, app *App) {
+	t.Helper()
+	app.StopWatcher(context.Background())
+}
+
+func waitForSelectionChange(t *testing.T, ch <-chan uint64) uint64 {
+	t.Helper()
+	select {
+	case revision := <-ch:
+		return revision
+	case <-time.After(testTimeout):
+		t.Fatal("timed out waiting for selection change")
+		return 0
+	}
+}
+
+func assertNoSelectionChange(t *testing.T, ch <-chan uint64) {
+	t.Helper()
+	select {
+	case revision := <-ch:
+		t.Fatalf("unexpected selection revision %d", revision)
+	case <-time.After(50 * time.Millisecond):
+	}
+}
+
 func TestStartWatcherRejectsSecondStart(t *testing.T) {
 	cfg := testConfig()
 
@@ -1385,6 +1951,39 @@ func TestRunSyncFailureCases(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestRunSyncPreservesPartialWritesOnError(t *testing.T) {
+	cfg := testConfig()
+	syncErr := errors.New("champ select changed during sync")
+	svc := newStubService()
+	svc.syncFn = func(context.Context, autobuild.SyncRequest) (autobuild.SyncResult, error) {
+		return autobuild.SyncResult{
+			DetectedChampionID: 145,
+			RunePageApplied:    true,
+			Warnings:           []string{"champ select changed during sync"},
+		}, syncErr
+	}
+
+	app := newTestApp(t, testAppOptions{
+		cfg: cfg,
+		serviceFactory: func(RuntimeConfig) (autobuild.Service, error) {
+			return svc, nil
+		},
+	})
+
+	if _, message := app.RunSync(context.Background()); message.Text != syncErr.Error() {
+		t.Fatalf("RunSync() message = %q, want %q", message.Text, syncErr.Error())
+	}
+
+	current := app.State(context.Background())
+	if current.LastSync == nil || !current.LastSync.RunePageApplied {
+		t.Fatalf("LastSync = %+v, want partial rune write", current.LastSync)
+	}
+	if current.LastSync.DetectedChampionID != 145 {
+		t.Fatalf("LastSync champion = %d, want 145", current.LastSync.DetectedChampionID)
+	}
+	assertMessageDescriptor(t, current.LastError, "", syncErr.Error())
 }
 
 func TestRunSyncRejectsConcurrentCalls(t *testing.T) {

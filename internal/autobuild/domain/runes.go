@@ -23,6 +23,23 @@ func IsStyle(styleID int) bool {
 	return false
 }
 
+func RuneStyleForKeystone(keystoneID int) (int, bool) {
+	switch keystoneID {
+	case RuneKeystonePressTheAttack, RuneKeystoneLethalTempo, RuneKeystoneFleetFootwork, RuneKeystoneConqueror:
+		return RuneStylePrecision, true
+	case RuneKeystoneElectrocute, RuneKeystoneDarkHarvest, RuneKeystoneHailOfBlades:
+		return RuneStyleDomination, true
+	case RuneKeystoneSummonAery, RuneKeystoneArcaneComet, RuneKeystoneStormraidersSurge, RuneKeystoneDeathfireTouch:
+		return RuneStyleSorcery, true
+	case RuneKeystoneGraspOfTheUndying, RuneKeystoneAftershock, RuneKeystoneGuardian:
+		return RuneStyleResolve, true
+	case RuneKeystoneGlacialAugment, RuneKeystoneUnsealedSpellbook, RuneKeystoneFirstStrike:
+		return RuneStyleInspiration, true
+	default:
+		return 0, false
+	}
+}
+
 const (
 	RuneKeystonePressTheAttack    = 8005
 	RuneKeystoneLethalTempo       = 8008

@@ -40,9 +40,9 @@ var defaultBuilds = domain.RecommendedBuilds{
 	Role: 4,
 	Builds: []domain.RecommendedBuild{{
 		Tier:    0,
-		Winrate:  52.3,
+		Winrate: 52.3,
 		Runes: &domain.BuildRunes{
-			PrimaryTree:    domain.RuneStyleResolve,
+			PrimaryTree:   domain.RuneStyleResolve,
 			SecondaryTree: domain.RuneStyleSorcery,
 			// real payload shape: 6 runes + 3 shards, the 9 perks the LCU requires
 			SelectedRunes:  []int{domain.RuneKeystoneGraspOfTheUndying, 8446, 8444, 8451, 8224, 8233},
@@ -177,18 +177,33 @@ func (c *coachlessStub) GetItemStats(ctx context.Context, token string, req doma
 type lcuStub struct {
 	detectedSelection        domain.DetectedSelection
 	detectErr                error
+	detectFn                 func(call int) (domain.DetectedSelection, error)
 	detectCalls              int
 	itemSetCalls             []domain.ApplyItemSetRequest
+	itemSetErr               error
 	runePageCalls            []domain.ApplyRunePageRequest
 	runePageErr              error
 	spellCalls               []domain.ApplySummonerSpellsRequest
+	spellApplyErr            error
 	watchCalls               int
 	watchEventsWithNoticesFn func(context.Context, chan<- domain.LCUEvent, chan<- domain.LCUWatchNotice) error
 	watchErr                 error
+
+	snapshotFn func(context.Context) (domain.ChampSelectState, domain.SnapshotState, error)
+}
+
+func (s *lcuStub) ChampSelectSnapshot(ctx context.Context) (domain.ChampSelectState, domain.SnapshotState, error) {
+	if s.snapshotFn != nil {
+		return s.snapshotFn(ctx)
+	}
+	return domain.ChampSelectState{}, domain.SnapshotUnknown, nil
 }
 
 func (l *lcuStub) DetectSelection(_ context.Context) (domain.DetectedSelection, error) {
 	l.detectCalls++
+	if l.detectFn != nil {
+		return l.detectFn(l.detectCalls)
+	}
 	if l.detectErr != nil {
 		return domain.DetectedSelection{}, l.detectErr
 	}
@@ -197,7 +212,7 @@ func (l *lcuStub) DetectSelection(_ context.Context) (domain.DetectedSelection, 
 
 func (l *lcuStub) ApplyItemSet(_ context.Context, req domain.ApplyItemSetRequest) error {
 	l.itemSetCalls = append(l.itemSetCalls, req)
-	return nil
+	return l.itemSetErr
 }
 
 func (l *lcuStub) ApplyRunePage(_ context.Context, req domain.ApplyRunePageRequest) error {
@@ -207,7 +222,7 @@ func (l *lcuStub) ApplyRunePage(_ context.Context, req domain.ApplyRunePageReque
 
 func (l *lcuStub) ApplySummonerSpells(_ context.Context, req domain.ApplySummonerSpellsRequest) error {
 	l.spellCalls = append(l.spellCalls, req)
-	return nil
+	return l.spellApplyErr
 }
 
 func (l *lcuStub) WatchEventsWithNotices(ctx context.Context, out chan<- domain.LCUEvent, notices chan<- domain.LCUWatchNotice) error {

@@ -107,25 +107,21 @@ func TestWatchEventsWithNoticesInterpretsEventsAndStopsOnCancel(t *testing.T) {
 				errCh <- client.WatchEventsWithNotices(ctx, events, tt.notices)
 			}()
 
-			select {
-			case event := <-events:
-				if event.EventType != "Create" {
-					t.Fatalf("expected event type Create, got %q", event.EventType)
-				}
-				if event.URI != "/lol-champ-select/v1/session" {
-					t.Fatalf("expected uri /lol-champ-select/v1/session, got %q", event.URI)
-				}
-				if event.Source != domain.LCUEventSourceStream {
-					t.Fatalf("event.Source = %q, want %q", event.Source, domain.LCUEventSourceStream)
-				}
-				if event.ConnectionID != 1 {
-					t.Fatalf("event.ConnectionID = %d, want 1", event.ConnectionID)
-				}
-				if event.ChampSelectPhase != "FINALIZATION" || event.GameID != "9876" {
-					t.Fatalf("event interpreted data = phase %q game %q, want FINALIZATION and 9876", event.ChampSelectPhase, event.GameID)
-				}
-			case <-time.After(2 * time.Second):
-				t.Fatal("timed out waiting for forwarded event")
+			event := waitForStreamEvent(t, events)
+			if event.EventType != "Create" {
+				t.Fatalf("expected event type Create, got %q", event.EventType)
+			}
+			if event.URI != "/lol-champ-select/v1/session" {
+				t.Fatalf("expected uri /lol-champ-select/v1/session, got %q", event.URI)
+			}
+			if event.Source != domain.LCUEventSourceStream {
+				t.Fatalf("event.Source = %q, want %q", event.Source, domain.LCUEventSourceStream)
+			}
+			if event.ConnectionID != 1 {
+				t.Fatalf("event.ConnectionID = %d, want 1", event.ConnectionID)
+			}
+			if event.ChampSelectPhase != "FINALIZATION" || event.GameID != "9876" {
+				t.Fatalf("event interpreted data = phase %q game %q, want FINALIZATION and 9876", event.ChampSelectPhase, event.GameID)
 			}
 
 			cancel()
@@ -209,13 +205,9 @@ func TestWatchEventsWithNoticesReconnectsAfterDisconnect(t *testing.T) {
 		errCh <- client.WatchEventsWithNotices(ctx, events, nil)
 	}()
 
-	select {
-	case event := <-events:
-		if event.EventType != "Update" {
-			t.Fatalf("expected Update event after reconnect, got %q", event.EventType)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for event after reconnect")
+	event := waitForStreamEvent(t, events)
+	if event.EventType != "Update" {
+		t.Fatalf("expected Update event after reconnect, got %q", event.EventType)
 	}
 
 	if connCount.Load() < 2 {
@@ -289,7 +281,7 @@ func TestWatchEventsWithNoticesEmitsConnectedAndFinalizationSnapshot(t *testing.
 		t.Fatalf("connected.ConnectionID = %d, want 1", connected.ConnectionID)
 	}
 
-	snapshot := waitForLCUNotice(t, notices, domain.LCUWatchNoticeSnapshotFinalization)
+	snapshot := waitForLCUNotice(t, notices, domain.LCUWatchNoticeSnapshotWaiting)
 	if snapshot.Phase != "FINALIZATION" {
 		t.Fatalf("snapshot.Phase = %q, want FINALIZATION", snapshot.Phase)
 	}
@@ -394,16 +386,12 @@ func TestWatchEventsWithNoticesReportsReconnectAndContinues(t *testing.T) {
 		t.Fatal("expected reconnecting notice error")
 	}
 
-	select {
-	case event := <-events:
-		if event.EventType != "Update" {
-			t.Fatalf("expected Update event after reconnect, got %q", event.EventType)
-		}
-		if event.ConnectionID < 2 {
-			t.Fatalf("event.ConnectionID = %d, want reconnect connection", event.ConnectionID)
-		}
-	case <-time.After(3 * time.Second):
-		t.Fatal("timed out waiting for event after reconnect")
+	event := waitForStreamEvent(t, events)
+	if event.EventType != "Update" {
+		t.Fatalf("expected Update event after reconnect, got %q", event.EventType)
+	}
+	if event.ConnectionID < 2 {
+		t.Fatalf("event.ConnectionID = %d, want reconnect connection", event.ConnectionID)
 	}
 
 	if connCount.Load() < 2 {
@@ -442,6 +430,23 @@ func TestDecodeLCUEvent(t *testing.T) {
 	}
 	if event.GameID != "abc" || event.ChampSelectPhase != "FINALIZATION" {
 		t.Fatalf("event interpreted data = phase %q game %q, want FINALIZATION and abc", event.ChampSelectPhase, event.GameID)
+	}
+}
+
+func waitForStreamEvent(t *testing.T, events <-chan domain.LCUEvent) domain.LCUEvent {
+	t.Helper()
+
+	deadline := time.After(3 * time.Second)
+	for {
+		select {
+		case event := <-events:
+			if event.Source == domain.LCUEventSourceStream {
+				return event
+			}
+		case <-deadline:
+			t.Fatal("timed out waiting for stream event")
+			return domain.LCUEvent{}
+		}
 	}
 }
 

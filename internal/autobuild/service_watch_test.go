@@ -2,487 +2,26 @@ package autobuild
 
 import (
 	"context"
-	"slices"
+	"errors"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/controlado/lol-autobuild/internal/autobuild/domain"
 )
 
-func TestWatchDoesNotRunStartupSyncAndStopsGracefully(t *testing.T) {
-	t.Parallel()
-
-	started := make(chan struct{})
-	lcu := watchTestLCU(func(ctx context.Context, _ chan<- domain.LCUEvent, _ chan<- domain.LCUWatchNotice) error {
-		close(started)
-		<-ctx.Done()
-		return nil
-	})
-
-	svc := newWatchTestService(t, lcu)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	cycleCh := make(chan WatchCycle, 1)
-	errCh := make(chan error, 1)
-
-	go func() {
-		errCh <- svc.Watch(ctx, watchTestRequest(func(cycle WatchCycle) {
-			cycleCh <- cycle
-		}))
-	}()
-
-	select {
-	case cycle := <-cycleCh:
-		t.Fatalf("unexpected watch cycle before events: %+v", cycle)
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for watch startup")
-	}
-
-	assertNoWatchCycle(t, cycleCh, 80*time.Millisecond)
-
-	cancel()
-	waitForWatchExit(t, errCh)
-
-	if lcu.detectCalls != 0 {
-		t.Fatalf("expected no sync cycle, got detectCalls=%d", lcu.detectCalls)
-	}
-}
-
-func TestWatchIgnoresNonFinalizationEventsAndSyncsOnFinalization(t *testing.T) {
+func TestWatchLocalPickTriggersOnce(t *testing.T) {
 	t.Parallel()
 
 	events := make(chan domain.LCUEvent)
 	lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
-	svc := newWatchTestService(t, lcu)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	cycleCh := make(chan WatchCycle, 2)
-	errCh := make(chan error, 1)
-
-	go func() {
-		errCh <- svc.Watch(ctx, watchTestRequest(func(cycle WatchCycle) {
-			cycleCh <- cycle
-		}))
-	}()
-
-	sendWatchEvent(t, events, champSelectSessionEvent("Create", "BAN_PICK"))
-	sendWatchEvent(t, events, champSelectSessionEvent("Update", "BAN_PICK"))
-	sendWatchEvent(t, events, domain.LCUEvent{EventType: "Update", URI: "/lol-champ-select/v1/session"})
-	sendWatchEvent(t, events, domain.LCUEvent{
-		EventType: "Create",
-		URI:       "/lol-champ-select/v1/grid",
-	})
-
-	assertNoWatchCycle(t, cycleCh, 80*time.Millisecond)
-
-	sendWatchEvent(t, events, champSelectSessionEvent("Update", "FINALIZATION"))
-
-	cycle := waitForWatchCycle(t, cycleCh)
-	if cycle.Trigger != WatchTriggerEvent {
-		t.Fatalf("expected event trigger, got %q", cycle.Trigger)
-	}
-	if cycle.EventURI != "/lol-champ-select/v1/session" {
-		t.Fatalf("expected event uri /lol-champ-select/v1/session, got %q", cycle.EventURI)
-	}
-	if cycle.EventType != "Update" {
-		t.Fatalf("expected finalization event type Update, got %q", cycle.EventType)
-	}
-
-	cancel()
-	waitForWatchExit(t, errCh)
-
-	if lcu.detectCalls != 1 {
-		t.Fatalf("expected one sync cycle, got detectCalls=%d", lcu.detectCalls)
-	}
-}
-
-func TestWatchRunsOnlyOncePerFinalization(t *testing.T) {
-	t.Parallel()
-
-	events := make(chan domain.LCUEvent)
-	lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
-	svc := newWatchTestService(t, lcu)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	cycleCh := make(chan WatchCycle, 3)
-	errCh := make(chan error, 1)
-
-	go func() {
-		errCh <- svc.Watch(ctx, watchTestRequest(func(cycle WatchCycle) {
-			cycleCh <- cycle
-		}))
-	}()
-
-	sendWatchEvent(t, events, champSelectSessionEvent("Create", "FINALIZATION"))
-	sendWatchEvent(t, events, champSelectSessionEvent("Update", "FINALIZATION"))
-
-	cycle := waitForWatchCycle(t, cycleCh)
-	if cycle.EventType != "Create" {
-		t.Fatalf("expected first finalization event to remain pending, got %q", cycle.EventType)
-	}
-
-	sendWatchEvent(t, events, champSelectSessionEvent("Update", "FINALIZATION"))
-	assertNoWatchCycle(t, cycleCh, 80*time.Millisecond)
-
-	cancel()
-	waitForWatchExit(t, errCh)
-
-	if lcu.detectCalls != 1 {
-		t.Fatalf("expected one sync cycle, got detectCalls=%d", lcu.detectCalls)
-	}
-}
-
-func TestWatchResetsFinalizationLockBetweenChampSelects(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name       string
-		resetEvent domain.LCUEvent
-	}{
-		{
-			name:       "delete session",
-			resetEvent: domain.LCUEvent{EventType: "Delete", URI: "/lol-champ-select/v1/session"},
-		},
-		{
-			name:       "new non-finalized create",
-			resetEvent: champSelectSessionEvent("Create", "BAN_PICK"),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			events := make(chan domain.LCUEvent)
-			lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
-			svc := newWatchTestService(t, lcu)
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			cycleCh := make(chan WatchCycle, 2)
-			errCh := make(chan error, 1)
-
-			go func() {
-				errCh <- svc.Watch(ctx, watchTestRequest(func(cycle WatchCycle) {
-					cycleCh <- cycle
-				}))
-			}()
-
-			sendWatchEvent(t, events, champSelectSessionEvent("Update", "FINALIZATION"))
-			_ = waitForWatchCycle(t, cycleCh)
-
-			sendWatchEvent(t, events, tt.resetEvent)
-			sendWatchEvent(t, events, champSelectSessionEvent("Update", "FINALIZATION"))
-			_ = waitForWatchCycle(t, cycleCh)
-
-			cancel()
-			waitForWatchExit(t, errCh)
-
-			if lcu.detectCalls != 2 {
-				t.Fatalf("expected two sync cycles after reset, got detectCalls=%d", lcu.detectCalls)
-			}
-		})
-	}
-}
-
-func TestWatchReconcilesSnapshotEvents(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name      string
-		phase     string
-		wantSync  bool
-		wantCycle WatchTrigger
-	}{
-		{
-			name:      "snapshot finalization runs sync",
-			phase:     "FINALIZATION",
-			wantSync:  true,
-			wantCycle: WatchTriggerSnapshot,
-		},
-		{
-			name:     "snapshot before finalization does not run sync",
-			phase:    "BAN_PICK",
-			wantSync: false,
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			events := make(chan domain.LCUEvent)
-			lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
-			svc := newWatchTestService(t, lcu)
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			cycleCh := make(chan WatchCycle, 1)
-			errCh := make(chan error, 1)
-
-			go func() {
-				errCh <- svc.Watch(ctx, watchTestRequest(func(cycle WatchCycle) {
-					cycleCh <- cycle
-				}))
-			}()
-
-			sendWatchEvent(t, events, champSelectSessionEventFromSource("Snapshot", tt.phase, domain.LCUEventSourceSnapshot, 1, "9876"))
-
-			if tt.wantSync {
-				cycle := waitForWatchCycle(t, cycleCh)
-				if cycle.Trigger != tt.wantCycle {
-					t.Fatalf("cycle.Trigger = %q, want %q", cycle.Trigger, tt.wantCycle)
-				}
-				if cycle.EventType != "Snapshot" {
-					t.Fatalf("cycle.EventType = %q, want Snapshot", cycle.EventType)
-				}
-			} else {
-				assertNoWatchCycle(t, cycleCh, 80*time.Millisecond)
-			}
-
-			cancel()
-			waitForWatchExit(t, errCh)
-
-			wantDetectCalls := 0
-			if tt.wantSync {
-				wantDetectCalls = 1
-			}
-			if lcu.detectCalls != wantDetectCalls {
-				t.Fatalf("detectCalls = %d, want %d", lcu.detectCalls, wantDetectCalls)
-			}
-		})
-	}
-}
-
-func TestWatchSessionGateDeduplicatesMixedGameIDPayloads(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name               string
-		beforeFirstCycle   []domain.LCUEvent
-		afterFirstCycle    []domain.LCUEvent
-		wantFirstEventType string
-	}{
-		{
-			name: "game id then missing game id",
-			beforeFirstCycle: []domain.LCUEvent{
-				champSelectSessionEventFromSource("Update", "FINALIZATION", domain.LCUEventSourceStream, 1, "9876"),
-			},
-			afterFirstCycle: []domain.LCUEvent{
-				champSelectSessionEventFromSource("Update", "FINALIZATION", domain.LCUEventSourceStream, 1, ""),
-			},
-			wantFirstEventType: "Update",
-		},
-		{
-			name: "missing game id then game id after sync",
-			beforeFirstCycle: []domain.LCUEvent{
-				champSelectSessionEventFromSource("Update", "FINALIZATION", domain.LCUEventSourceStream, 1, ""),
-			},
-			afterFirstCycle: []domain.LCUEvent{
-				champSelectSessionEventFromSource("Update", "FINALIZATION", domain.LCUEventSourceStream, 1, "9876"),
-			},
-			wantFirstEventType: "Update",
-		},
-		{
-			name: "missing game id promoted while pending",
-			beforeFirstCycle: []domain.LCUEvent{
-				champSelectSessionEventFromSource("Update", "FINALIZATION", domain.LCUEventSourceStream, 1, ""),
-				champSelectSessionEventFromSource("Update", "FINALIZATION", domain.LCUEventSourceStream, 1, "9876"),
-			},
-			wantFirstEventType: "Update",
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			events := make(chan domain.LCUEvent)
-			lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
-			svc := newWatchTestService(t, lcu)
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			cycleCh := make(chan WatchCycle, 2)
-			errCh := make(chan error, 1)
-
-			go func() {
-				errCh <- svc.Watch(ctx, watchTestRequest(func(cycle WatchCycle) {
-					cycleCh <- cycle
-				}))
-			}()
-
-			for _, event := range tt.beforeFirstCycle {
-				sendWatchEvent(t, events, event)
-			}
-
-			cycle := waitForWatchCycle(t, cycleCh)
-			if cycle.EventType != tt.wantFirstEventType {
-				t.Fatalf("cycle.EventType = %q, want %q", cycle.EventType, tt.wantFirstEventType)
-			}
-
-			for _, event := range tt.afterFirstCycle {
-				sendWatchEvent(t, events, event)
-			}
-			assertNoWatchCycle(t, cycleCh, 80*time.Millisecond)
-
-			cancel()
-			waitForWatchExit(t, errCh)
-
-			if lcu.detectCalls != 1 {
-				t.Fatalf("expected one sync cycle, got detectCalls=%d", lcu.detectCalls)
-			}
-		})
-	}
-}
-
-func TestWatchSessionGateAllowsNewFinalizationWindows(t *testing.T) {
-	t.Parallel()
-
-	tests := []struct {
-		name        string
-		secondEvent domain.LCUEvent
-	}{
-		{
-			name:        "reconnected update without game id",
-			secondEvent: champSelectSessionEventFromSource("Update", "FINALIZATION", domain.LCUEventSourceStream, 2, ""),
-		},
-		{
-			name:        "create finalization starts new anonymous session",
-			secondEvent: champSelectSessionEventFromSource("Create", "FINALIZATION", domain.LCUEventSourceStream, 1, ""),
-		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-
-			events := make(chan domain.LCUEvent)
-			lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
-			svc := newWatchTestService(t, lcu)
-
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-
-			cycleCh := make(chan WatchCycle, 2)
-			errCh := make(chan error, 1)
-
-			go func() {
-				errCh <- svc.Watch(ctx, watchTestRequest(func(cycle WatchCycle) {
-					cycleCh <- cycle
-				}))
-			}()
-
-			sendWatchEvent(t, events, champSelectSessionEventFromSource("Update", "FINALIZATION", domain.LCUEventSourceStream, 1, ""))
-			_ = waitForWatchCycle(t, cycleCh)
-
-			sendWatchEvent(t, events, tt.secondEvent)
-			_ = waitForWatchCycle(t, cycleCh)
-
-			cancel()
-			waitForWatchExit(t, errCh)
-
-			if lcu.detectCalls != 2 {
-				t.Fatalf("expected two sync cycles, got detectCalls=%d", lcu.detectCalls)
-			}
-		})
-	}
-}
-
-func TestWatchForwardsSnapshotUnavailableNotice(t *testing.T) {
-	t.Parallel()
-
-	started := make(chan struct{})
-	lcu := watchTestLCU(nil)
-	lcu.watchEventsWithNoticesFn = func(ctx context.Context, _ chan<- domain.LCUEvent, notices chan<- domain.LCUWatchNotice) error {
-		close(started)
-		select {
-		case notices <- domain.LCUWatchNotice{
-			Kind:    domain.LCUWatchNoticeSnapshotWaiting,
-			Message: "snapshot unavailable",
-			Err:     context.DeadlineExceeded,
-			URI:     champSelectSessionURI,
-		}:
-		case <-ctx.Done():
-			return nil
-		}
-		<-ctx.Done()
-		return nil
-	}
-
-	svc := newWatchTestService(t, lcu)
-
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-
-	cycleCh := make(chan WatchCycle, 1)
-	noticeCh := make(chan WatchNotice, 1)
-	errCh := make(chan error, 1)
+	sessionChanges := make(chan uint64, 4)
+	cycles := make(chan WatchCycle, 4)
 	req := watchTestRequest(func(cycle WatchCycle) {
-		cycleCh <- cycle
+		cycles <- cycle
 	})
-	req.OnNotice = func(notice WatchNotice) {
-		noticeCh <- notice
-	}
-
-	go func() {
-		errCh <- svc.Watch(ctx, req)
-	}()
-
-	select {
-	case <-started:
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for watch startup")
-	}
-
-	select {
-	case notice := <-noticeCh:
-		if notice.Kind != WatchNoticeSnapshotWaiting {
-			t.Fatalf("notice.Kind = %q, want %q", notice.Kind, WatchNoticeSnapshotWaiting)
-		}
-		if notice.Err == nil {
-			t.Fatal("expected notice error")
-		}
-	case <-time.After(2 * time.Second):
-		t.Fatal("timed out waiting for watch notice")
-	}
-
-	assertNoWatchCycle(t, cycleCh, 80*time.Millisecond)
-
-	cancel()
-	waitForWatchExit(t, errCh)
-}
-
-func TestWatchReadsSelectedMatchupsAtCycleTime(t *testing.T) {
-	t.Parallel()
-
-	events := make(chan domain.LCUEvent)
-	lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
-	lcu.detectedSelection.EnemyChampions = []domain.ChampionRef{{ID: 22}, {ID: 99}}
-	coachless := &coachlessStub{}
-	svc, err := NewService(ServiceDeps{
-		Coachless: coachless,
-		Tokens:    tokenProviderStub{token: "t"},
-		LCU:       lcu,
-	})
-	if err != nil {
-		t.Fatalf("NewService() error = %v", err)
-	}
-
-	selected := []int{22}
-	req := watchTestRequest(func(WatchCycle) {})
-	req.SelectedMatchupChampionIDs = func() []int {
-		return slices.Clone(selected)
+	req.OnSessionChange = func(_ domain.ChampSelectIdentity, generation uint64) {
+		sessionChanges <- generation
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -490,49 +29,433 @@ func TestWatchReadsSelectedMatchupsAtCycleTime(t *testing.T) {
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- svc.Watch(ctx, req)
+		errCh <- newWatchTestService(t, lcu).Watch(ctx, req)
 	}()
 
-	selected = []int{99}
-	sendWatchEvent(t, events, champSelectSessionEvent("Update", "FINALIZATION"))
+	identity := domain.ChampSelectIdentity{GameID: "9876"}
+	sendWatchEvent(t, events, watchSnapshotEvent(identity, domain.LocalPickUnlocked, 0))
+	waitForWatchGeneration(t, sessionChanges)
 
-	waitForCondition(t, func() bool {
-		coachless.mu.Lock()
-		defer coachless.mu.Unlock()
-		return coachless.buildsReq != nil
-	}, "coachless builds call")
+	sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickUnlocked, 0))
+	sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickUnlocked, 240))
+	sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickUnlocked, 240))
+	sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickLocked, 240))
+	sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickLocked, 240))
+	sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickUnlocked, 0))
+	sendWatchEvent(t, events, domain.LCUEvent{
+		EventType:        "Update",
+		URI:              champSelectSessionURI,
+		ChampSelectPhase: "FINALIZATION",
+	})
 
-	coachless.mu.Lock()
-	got := slices.Clone(coachless.buildsReq.CommonFilters.MatchupChampionIDs)
-	coachless.mu.Unlock()
-	if len(got) != 1 || got[0] != 99 {
-		t.Fatalf("MatchupChampionIDs = %+v, want [99]", got)
+	cycle := waitForWatchCycle(t, cycles)
+	if cycle.Trigger != WatchTriggerEvent {
+		t.Fatalf("cycle.Trigger = %q, want %q", cycle.Trigger, WatchTriggerEvent)
+	}
+	assertNoWatchCycle(t, cycles, 60*time.Millisecond)
+
+	cancel()
+	waitForWatchExit(t, errCh)
+}
+
+func TestWatchInitialSnapshotDoesNotSync(t *testing.T) {
+	t.Parallel()
+
+	t.Run("stale lifecycle events for a locked snapshot", func(t *testing.T) {
+		t.Parallel()
+
+		events := make(chan domain.LCUEvent)
+		lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
+		identity := domain.ChampSelectIdentity{GameID: "42"}
+		lcu.snapshotFn = func(context.Context) (domain.ChampSelectState, domain.SnapshotState, error) {
+			return domain.ChampSelectState{SessionKey: "game:42", Identity: identity}, domain.SnapshotPresent, nil
+		}
+		sessionChanges := make(chan uint64, 4)
+		cycles := make(chan WatchCycle, 4)
+		req := watchTestRequest(func(cycle WatchCycle) { cycles <- cycle })
+		req.OnSessionChange = func(_ domain.ChampSelectIdentity, generation uint64) {
+			sessionChanges <- generation
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- newWatchTestService(t, lcu).Watch(ctx, req) }()
+
+		sendWatchEvent(t, events, watchSnapshotEvent(identity, domain.LocalPickLocked, 240))
+		waitForWatchGeneration(t, sessionChanges)
+
+		sendWatchEvent(t, events, domain.LCUEvent{EventType: "Delete", URI: champSelectSessionURI})
+		sendWatchEvent(t, events, domain.LCUEvent{EventType: "Create", URI: champSelectSessionURI})
+		sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickUnlocked, 0))
+		sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickLocked, 240))
+
+		assertNoWatchCycle(t, cycles, 60*time.Millisecond)
+		assertNoWatchGeneration(t, sessionChanges, 30*time.Millisecond)
+
+		cancel()
+		waitForWatchExit(t, errCh)
+	})
+
+	t.Run("initial absence then stale create", func(t *testing.T) {
+		t.Parallel()
+
+		events := make(chan domain.LCUEvent)
+		lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
+		var (
+			mu      sync.Mutex
+			present bool
+			state   domain.ChampSelectState
+		)
+		lcu.snapshotFn = func(context.Context) (domain.ChampSelectState, domain.SnapshotState, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !present {
+				return domain.ChampSelectState{}, domain.SnapshotAbsent, nil
+			}
+			return state, domain.SnapshotPresent, nil
+		}
+		cycles := make(chan WatchCycle, 4)
+		req := watchTestRequest(func(cycle WatchCycle) { cycles <- cycle })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- newWatchTestService(t, lcu).Watch(ctx, req) }()
+
+		sendWatchEvent(t, events, watchSnapshotAbsentEvent())
+		sendWatchEvent(t, events, domain.LCUEvent{EventType: "Create", URI: champSelectSessionURI})
+		assertNoWatchCycle(t, cycles, 50*time.Millisecond)
+
+		identity := domain.ChampSelectIdentity{GameID: "7"}
+		mu.Lock()
+		present = true
+		state = domain.ChampSelectState{SessionKey: "game:7", Identity: identity}
+		mu.Unlock()
+		sendWatchEvent(t, events, domain.LCUEvent{EventType: "Create", URI: champSelectSessionURI})
+		sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickLocked, 99))
+
+		cycle := waitForWatchCycle(t, cycles)
+		if cycle.Trigger != WatchTriggerEvent {
+			t.Fatalf("cycle.Trigger = %q, want event", cycle.Trigger)
+		}
+
+		cancel()
+		waitForWatchExit(t, errCh)
+	})
+
+	t.Run("unknown snapshot establishes baseline", func(t *testing.T) {
+		t.Parallel()
+
+		events := make(chan domain.LCUEvent)
+		lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
+		cycles := make(chan WatchCycle, 2)
+		req := watchTestRequest(func(cycle WatchCycle) { cycles <- cycle })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- newWatchTestService(t, lcu).Watch(ctx, req) }()
+
+		identity := domain.ChampSelectIdentity{GameID: "8"}
+		sendWatchEvent(t, events, domain.LCUEvent{EventType: "Snapshot", URI: champSelectSessionURI, Source: domain.LCUEventSourceSnapshot, SnapshotState: domain.SnapshotUnknown})
+		sendWatchEvent(t, events, watchSnapshotEvent(identity, domain.LocalPickLocked, 10))
+		assertNoWatchCycle(t, cycles, 50*time.Millisecond)
+
+		sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickUnlocked, 0))
+		sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickLocked, 10))
+		assertNoWatchCycle(t, cycles, 50*time.Millisecond)
+
+		cancel()
+		waitForWatchExit(t, errCh)
+	})
+
+	t.Run("reconnect catches one missed lock", func(t *testing.T) {
+		t.Parallel()
+
+		events := make(chan domain.LCUEvent)
+		lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
+		cycles := make(chan WatchCycle, 2)
+		req := watchTestRequest(func(cycle WatchCycle) { cycles <- cycle })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- newWatchTestService(t, lcu).Watch(ctx, req) }()
+
+		identity := domain.ChampSelectIdentity{GameID: "9"}
+		sendWatchEvent(t, events, watchSnapshotEvent(identity, domain.LocalPickUnlocked, 0))
+		sendWatchEvent(t, events, watchSnapshotEvent(identity, domain.LocalPickLocked, 55))
+		cycle := waitForWatchCycle(t, cycles)
+		if cycle.Trigger != WatchTriggerEvent {
+			t.Fatalf("cycle.Trigger = %q, want event", cycle.Trigger)
+		}
+		sendWatchEvent(t, events, watchSnapshotEvent(identity, domain.LocalPickLocked, 55))
+		assertNoWatchCycle(t, cycles, 50*time.Millisecond)
+
+		cancel()
+		waitForWatchExit(t, errCh)
+	})
+
+	t.Run("anonymous session promotion", func(t *testing.T) {
+		t.Parallel()
+
+		events := make(chan domain.LCUEvent)
+		lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
+		cycles := make(chan WatchCycle, 2)
+		req := watchTestRequest(func(cycle WatchCycle) { cycles <- cycle })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- newWatchTestService(t, lcu).Watch(ctx, req) }()
+
+		anonymous := domain.ChampSelectIdentity{Fingerprint: "queue:420:local:1:my:1,:their:6,"}
+		promoted := domain.ChampSelectIdentity{GameID: "123", Fingerprint: anonymous.Fingerprint}
+		sendWatchEvent(t, events, watchSnapshotEvent(anonymous, domain.LocalPickUnlocked, 0))
+		sendWatchEvent(t, events, watchSnapshotEvent(promoted, domain.LocalPickUnlocked, 0))
+		assertNoWatchCycle(t, cycles, 50*time.Millisecond)
+
+		sendWatchEvent(t, events, watchUpdateEvent(promoted, domain.LocalPickLocked, 145))
+		_ = waitForWatchCycle(t, cycles)
+
+		cancel()
+		waitForWatchExit(t, errCh)
+	})
+
+	t.Run("confirmed delete then new session", func(t *testing.T) {
+		t.Parallel()
+
+		events := make(chan domain.LCUEvent)
+		lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
+		var (
+			mu      sync.Mutex
+			present bool
+			state   domain.ChampSelectState
+		)
+		lcu.snapshotFn = func(context.Context) (domain.ChampSelectState, domain.SnapshotState, error) {
+			mu.Lock()
+			defer mu.Unlock()
+			if !present {
+				return domain.ChampSelectState{}, domain.SnapshotAbsent, nil
+			}
+			return state, domain.SnapshotPresent, nil
+		}
+		sessionChanges := make(chan uint64, 4)
+		cycles := make(chan WatchCycle, 2)
+		req := watchTestRequest(func(cycle WatchCycle) { cycles <- cycle })
+		req.OnSessionChange = func(_ domain.ChampSelectIdentity, generation uint64) {
+			sessionChanges <- generation
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- newWatchTestService(t, lcu).Watch(ctx, req) }()
+
+		first := domain.ChampSelectIdentity{GameID: "1"}
+		sendWatchEvent(t, events, watchSnapshotEvent(first, domain.LocalPickUnlocked, 0))
+		waitForWatchGeneration(t, sessionChanges)
+		sendWatchEvent(t, events, domain.LCUEvent{EventType: "Delete", URI: champSelectSessionURI})
+		waitForWatchGeneration(t, sessionChanges)
+
+		second := domain.ChampSelectIdentity{GameID: "2"}
+		mu.Lock()
+		present = true
+		state = domain.ChampSelectState{SessionKey: "game:2", Identity: second}
+		mu.Unlock()
+		sendWatchEvent(t, events, domain.LCUEvent{EventType: "Create", URI: champSelectSessionURI})
+		sendWatchEvent(t, events, watchUpdateEvent(second, domain.LocalPickLocked, 22))
+		_ = waitForWatchCycle(t, cycles)
+
+		cancel()
+		waitForWatchExit(t, errCh)
+	})
+
+	t.Run("ambiguous identity does not invent transition", func(t *testing.T) {
+		t.Parallel()
+
+		events := make(chan domain.LCUEvent)
+		lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
+		cycles := make(chan WatchCycle, 2)
+		req := watchTestRequest(func(cycle WatchCycle) { cycles <- cycle })
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		errCh := make(chan error, 1)
+		go func() { errCh <- newWatchTestService(t, lcu).Watch(ctx, req) }()
+
+		identity := domain.ChampSelectIdentity{GameID: "10"}
+		sendWatchEvent(t, events, watchSnapshotEvent(domain.ChampSelectIdentity{}, domain.LocalPickLocked, 10))
+		sendWatchEvent(t, events, watchSnapshotEvent(identity, domain.LocalPickLocked, 10))
+		assertNoWatchCycle(t, cycles, 50*time.Millisecond)
+
+		cancel()
+		waitForWatchExit(t, errCh)
+	})
+}
+
+func TestWatchIgnoresSelectionChangeBeforePickLock(t *testing.T) {
+	t.Parallel()
+
+	events := make(chan domain.LCUEvent)
+	lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
+	sessionChanges := make(chan uint64, 4)
+	cycles := make(chan WatchCycle, 4)
+	req := watchTestRequest(func(cycle WatchCycle) { cycles <- cycle })
+	req.OnSessionChange = func(_ domain.ChampSelectIdentity, generation uint64) {
+		sessionChanges <- generation
+	}
+	selectionChanges := make(chan uint64, 4)
+	req.SelectionChanges = selectionChanges
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- newWatchTestService(t, lcu).Watch(ctx, req) }()
+
+	identity := domain.ChampSelectIdentity{GameID: "77"}
+	sendWatchEvent(t, events, watchSnapshotEvent(identity, domain.LocalPickUnlocked, 145))
+	waitForWatchGeneration(t, sessionChanges)
+
+	selectionChanges <- 1
+	assertNoWatchCycle(t, cycles, 50*time.Millisecond)
+
+	sendWatchEvent(t, events, watchUpdateEvent(identity, domain.LocalPickLocked, 145))
+	cycle := waitForWatchCycle(t, cycles)
+	if cycle.Trigger != WatchTriggerEvent {
+		t.Fatalf("cycle.Trigger = %q, want event", cycle.Trigger)
 	}
 
 	cancel()
 	waitForWatchExit(t, errCh)
 }
 
-func TestWatchRequestSyncRequestPropagatesRegions(t *testing.T) {
+func TestWatchReportsWritesFromDiscardedSync(t *testing.T) {
 	t.Parallel()
 
-	req := WatchRequest{
-		Regions:                    []int{CoachlessRegionBR, CoachlessRegionNA},
-		SelectedMatchupChampionIDs: func() []int { return []int{22} },
+	events := make(chan domain.LCUEvent)
+	lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
+	var (
+		mu      sync.Mutex
+		present = true
+		state   = domain.ChampSelectState{SessionKey: "game:9", Identity: domain.ChampSelectIdentity{GameID: "9"}}
+	)
+	lcu.snapshotFn = func(context.Context) (domain.ChampSelectState, domain.SnapshotState, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !present {
+			return domain.ChampSelectState{}, domain.SnapshotAbsent, nil
+		}
+		return state, domain.SnapshotPresent, nil
 	}
 
-	got := req.syncRequest()
-	if !slices.Equal(got.Regions, []int{CoachlessRegionBR, CoachlessRegionNA}) {
-		t.Fatalf("Regions = %+v, want [BR NA]", got.Regions)
-	}
-	if !slices.Equal(got.MatchupChampionIDs, []int{22}) {
-		t.Fatalf("MatchupChampionIDs = %+v, want [22]", got.MatchupChampionIDs)
+	started := make(chan struct{})
+	cycles := make(chan WatchCycle, 4)
+	req := watchTestRequest(func(cycle WatchCycle) { cycles <- cycle })
+	req.RunSync = func(ctx context.Context, request WatchSyncRequest) (SyncResult, uint64, error) {
+		close(started)
+		<-ctx.Done()
+		return SyncResult{RunePageApplied: true}, request.SelectionRevision, ctx.Err()
 	}
 
-	got.Regions[0] = CoachlessRegionKR
-	if req.Regions[0] != CoachlessRegionBR {
-		t.Fatalf("syncRequest should clone regions, got req.Regions=%+v", req.Regions)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- newWatchTestService(t, lcu).Watch(ctx, req) }()
+
+	sendWatchEvent(t, events, watchSnapshotEvent(state.Identity, domain.LocalPickUnlocked, 0))
+	sendWatchEvent(t, events, watchUpdateEvent(state.Identity, domain.LocalPickLocked, 145))
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for sync start")
 	}
+
+	mu.Lock()
+	present = false
+	mu.Unlock()
+	sendWatchEvent(t, events, domain.LCUEvent{EventType: "Delete", URI: champSelectSessionURI})
+
+	cycle := waitForWatchCycle(t, cycles)
+	if cycle.Result == nil || !cycle.Result.RunePageApplied {
+		t.Fatalf("cycle.Result = %+v, want applied rune page", cycle.Result)
+	}
+	if cycle.Err != nil {
+		t.Fatalf("cycle.Err = %v, want nil for a canceled sync that applied writes", cycle.Err)
+	}
+
+	cancel()
+	waitForWatchExit(t, errCh)
+}
+
+func TestWatchProcessesChangesWhileSyncRuns(t *testing.T) {
+	t.Parallel()
+
+	events := make(chan domain.LCUEvent)
+	lcu := watchTestLCU(watchEventsWithNoticesFrom(events))
+	var (
+		mu      sync.Mutex
+		present = true
+		state   = domain.ChampSelectState{SessionKey: "game:5", Identity: domain.ChampSelectIdentity{GameID: "5"}}
+	)
+	lcu.snapshotFn = func(context.Context) (domain.ChampSelectState, domain.SnapshotState, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		if !present {
+			return domain.ChampSelectState{}, domain.SnapshotAbsent, nil
+		}
+		return state, domain.SnapshotPresent, nil
+	}
+
+	firstStarted := make(chan uint64, 4)
+	cycles := make(chan WatchCycle, 4)
+	req := watchTestRequest(func(cycle WatchCycle) { cycles <- cycle })
+	req.Debounce = 10 * time.Millisecond
+	req.RunSync = func(ctx context.Context, request WatchSyncRequest) (SyncResult, uint64, error) {
+		if request.SelectionRevision == 1 {
+			firstStarted <- request.SelectionRevision
+			<-ctx.Done()
+			return SyncResult{}, request.SelectionRevision, ctx.Err()
+		}
+		return SyncResult{DetectedChampionID: 145}, request.SelectionRevision, nil
+	}
+	selectionChanges := make(chan uint64, 4)
+	req.SelectionChanges = selectionChanges
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	errCh := make(chan error, 1)
+	go func() { errCh <- newWatchTestService(t, lcu).Watch(ctx, req) }()
+
+	sendWatchEvent(t, events, watchSnapshotEvent(state.Identity, domain.LocalPickUnlocked, 0))
+	sendWatchEvent(t, events, watchUpdateEvent(state.Identity, domain.LocalPickLocked, 145))
+
+	lockCycle := waitForWatchCycle(t, cycles)
+	if lockCycle.Trigger != WatchTriggerEvent {
+		t.Fatalf("lock cycle.Trigger = %q, want event", lockCycle.Trigger)
+	}
+
+	selectionChanges <- 1
+	waitForSelectionStart(t, firstStarted, 1)
+	selectionChanges <- 2
+
+	cycle := waitForWatchCycle(t, cycles)
+	if cycle.Trigger != WatchTriggerSelection || cycle.EventType != "Selection" {
+		t.Fatalf("cycle = %+v, want selection", cycle)
+	}
+	if cycle.Result == nil || cycle.Result.DetectedChampionID != 145 {
+		t.Fatalf("cycle.Result = %+v, want champion 145", cycle.Result)
+	}
+
+	mu.Lock()
+	present = false
+	mu.Unlock()
+	sendWatchEvent(t, events, domain.LCUEvent{EventType: "Delete", URI: champSelectSessionURI})
+
+	cancel()
+	waitForWatchExit(t, errCh)
+	assertNoWatchCycle(t, cycles, 30*time.Millisecond)
 }
 
 func newWatchTestService(t *testing.T, lcu *lcuStub) Service {
@@ -546,7 +469,6 @@ func newWatchTestService(t *testing.T, lcu *lcuStub) Service {
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-
 	return svc
 }
 
@@ -568,7 +490,7 @@ func watchTestRequest(onCycle func(WatchCycle)) WatchRequest {
 		ApplySpells: true,
 		KeepFlash:   true,
 		DryRun:      true,
-		Debounce:    20 * time.Millisecond,
+		Debounce:    10 * time.Millisecond,
 		OnCycle:     onCycle,
 	}
 }
@@ -590,18 +512,36 @@ func watchEventsWithNoticesFrom(events <-chan domain.LCUEvent) func(context.Cont
 	}
 }
 
-func champSelectSessionEvent(eventType string, phase string) domain.LCUEvent {
-	return champSelectSessionEventFromSource(eventType, phase, "", 0, "")
+func watchSnapshotEvent(identity domain.ChampSelectIdentity, pick domain.LocalPickState, championID int) domain.LCUEvent {
+	return domain.LCUEvent{
+		EventType:           "Snapshot",
+		URI:                 champSelectSessionURI,
+		Source:              domain.LCUEventSourceSnapshot,
+		SnapshotState:       domain.SnapshotPresent,
+		Identity:            identity,
+		GameID:              identity.GameID,
+		LocalPickState:      pick,
+		LocalPickChampionID: championID,
+	}
 }
 
-func champSelectSessionEventFromSource(eventType string, phase string, source domain.LCUEventSource, connectionID int, gameID string) domain.LCUEvent {
+func watchSnapshotAbsentEvent() domain.LCUEvent {
 	return domain.LCUEvent{
-		EventType:        eventType,
-		URI:              "/lol-champ-select/v1/session",
-		Source:           source,
-		ConnectionID:     connectionID,
-		ChampSelectPhase: phase,
-		GameID:           gameID,
+		EventType:     "Snapshot",
+		URI:           champSelectSessionURI,
+		Source:        domain.LCUEventSourceSnapshot,
+		SnapshotState: domain.SnapshotAbsent,
+	}
+}
+
+func watchUpdateEvent(identity domain.ChampSelectIdentity, pick domain.LocalPickState, championID int) domain.LCUEvent {
+	return domain.LCUEvent{
+		EventType:           "Update",
+		URI:                 champSelectSessionURI,
+		Identity:            identity,
+		GameID:              identity.GameID,
+		LocalPickState:      pick,
+		LocalPickChampionID: championID,
 	}
 }
 
@@ -615,11 +555,11 @@ func sendWatchEvent(t *testing.T, events chan<- domain.LCUEvent, event domain.LC
 	}
 }
 
-func waitForWatchCycle(t *testing.T, cycleCh <-chan WatchCycle) WatchCycle {
+func waitForWatchCycle(t *testing.T, cycles <-chan WatchCycle) WatchCycle {
 	t.Helper()
 
 	select {
-	case cycle := <-cycleCh:
+	case cycle := <-cycles:
 		return cycle
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for watch cycle")
@@ -627,11 +567,11 @@ func waitForWatchCycle(t *testing.T, cycleCh <-chan WatchCycle) WatchCycle {
 	}
 }
 
-func assertNoWatchCycle(t *testing.T, cycleCh <-chan WatchCycle, duration time.Duration) {
+func assertNoWatchCycle(t *testing.T, cycles <-chan WatchCycle, duration time.Duration) {
 	t.Helper()
 
 	select {
-	case cycle := <-cycleCh:
+	case cycle := <-cycles:
 		t.Fatalf("unexpected watch cycle: %+v", cycle)
 	case <-time.After(duration):
 	}
@@ -642,7 +582,7 @@ func waitForWatchExit(t *testing.T, errCh <-chan error) {
 
 	select {
 	case err := <-errCh:
-		if err != nil {
+		if err != nil && !errors.Is(err, context.Canceled) {
 			t.Fatalf("Watch() error = %v", err)
 		}
 	case <-time.After(2 * time.Second):
@@ -650,21 +590,37 @@ func waitForWatchExit(t *testing.T, errCh <-chan error) {
 	}
 }
 
-func waitForCondition(t *testing.T, condition func() bool, label string) {
+func waitForWatchGeneration(t *testing.T, generations <-chan uint64) uint64 {
 	t.Helper()
 
-	deadline := time.After(2 * time.Second)
-	ticker := time.NewTicker(10 * time.Millisecond)
-	defer ticker.Stop()
+	select {
+	case generation := <-generations:
+		return generation
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for session change")
+		return 0
+	}
+}
 
-	for {
-		select {
-		case <-deadline:
-			t.Fatalf("timed out waiting for %s", label)
-		case <-ticker.C:
-			if condition() {
-				return
-			}
+func assertNoWatchGeneration(t *testing.T, generations <-chan uint64, duration time.Duration) {
+	t.Helper()
+
+	select {
+	case generation := <-generations:
+		t.Fatalf("unexpected session change generation %d", generation)
+	case <-time.After(duration):
+	}
+}
+
+func waitForSelectionStart(t *testing.T, started <-chan uint64, revision uint64) {
+	t.Helper()
+
+	select {
+	case got := <-started:
+		if got != revision {
+			t.Fatalf("started revision = %d, want %d", got, revision)
 		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for selection sync")
 	}
 }

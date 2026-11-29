@@ -87,6 +87,47 @@ func (c *Client) DetectEnemyChampions(ctx context.Context) (champSelectState dom
 	return domain.ChampSelectState{}, attempt.finish(ErrChampSelectUnavailable)
 }
 
+func (c *Client) ChampSelectSnapshot(ctx context.Context) (domain.ChampSelectState, domain.SnapshotState, error) {
+	if !c.Enabled {
+		return domain.ChampSelectState{}, domain.SnapshotUnknown, ErrNotConfigured
+	}
+
+	var (
+		state      domain.ChampSelectState
+		snapshot   = domain.SnapshotUnknown
+		attempt    = newConnectionAttempt()
+		handleInfo = func(info connectionInfo, candidateLabel string) bool {
+			raw, presence, err := c.fetchChampSelectSnapshot(ctx, info)
+			snapshot = presence
+			if err != nil {
+				attempt.observe(candidateLabel, nil, err)
+				return false
+			}
+			if presence == domain.SnapshotAbsent {
+				return true
+			}
+
+			session, ok := parseChampSelectSession(raw)
+			if !ok {
+				snapshot = domain.SnapshotUnknown
+				attempt.observe(candidateLabel, nil, fmt.Errorf("%w: invalid champ select snapshot", ErrChampSelectUnavailable))
+				return false
+			}
+
+			state = champSelectStateFromSession(session)
+			return true
+		}
+	)
+
+	if success, err := c.forEachCandidate(ctx, attempt, handleInfo); err != nil {
+		return domain.ChampSelectState{}, domain.SnapshotUnknown, err
+	} else if success {
+		return state, snapshot, nil
+	}
+
+	return domain.ChampSelectState{}, domain.SnapshotUnknown, attempt.finish(ErrChampSelectUnavailable)
+}
+
 func classifyDetectSelectionError(err error) error {
 	switch {
 	case errors.Is(err, ErrChampionNotSelected):
@@ -122,10 +163,13 @@ func selectionFromSession(session champSelectSession) (domain.DetectedSelection,
 	}
 
 	return domain.DetectedSelection{
-		ChampionID:   member.ChampionID,
-		Position:     position,
-		QueueID:      session.QueueID,
-		IsAutofilled: member.IsAutofilled,
+		ChampionID:      member.ChampionID,
+		Position:        position,
+		QueueID:         session.QueueID,
+		IsAutofilled:    member.IsAutofilled,
+		Identity:        champSelectIdentity(session),
+		CurrentSpell1ID: member.Spell1ID,
+		CurrentSpell2ID: member.Spell2ID,
 	}, nil
 }
 

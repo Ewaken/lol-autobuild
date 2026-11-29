@@ -21,6 +21,15 @@ type champSelectSession struct {
 	MyTeam            []champSelectPlayerSelection `json:"myTeam"`
 	TheirTeam         []champSelectPlayerSelection `json:"theirTeam"`
 	GameID            json.RawMessage              `json:"gameId"`
+	Actions           json.RawMessage              `json:"actions"`
+}
+
+type champSelectAction struct {
+	ActorCellID  int    `json:"actorCellId"`
+	ChampionID   int    `json:"championId"`
+	Completed    bool   `json:"completed"`
+	IsAllyAction bool   `json:"isAllyAction"`
+	Type         string `json:"type"`
 }
 
 type champSelectPlayerSelection struct {
@@ -45,6 +54,7 @@ func localPlayerFromSession(session champSelectSession) (champSelectPlayerSelect
 func champSelectStateFromSession(session champSelectSession) domain.ChampSelectState {
 	return domain.ChampSelectState{
 		SessionKey:     champSelectSessionKey(session),
+		Identity:       champSelectIdentity(session),
 		EnemyChampions: enemyChampionsFromSession(session),
 	}
 }
@@ -61,10 +71,22 @@ func enemyChampionsFromSession(session champSelectSession) []domain.ChampionRef 
 }
 
 func champSelectSessionKey(session champSelectSession) string {
-	if gameID := gameIDFromRaw(session.GameID); gameID != "" {
-		return "game:" + gameID
+	identity := champSelectIdentity(session)
+	if identity.GameID != "" {
+		return "game:" + identity.GameID
 	}
+	return identity.Fingerprint
+}
 
+func champSelectIdentity(session champSelectSession) domain.ChampSelectIdentity {
+	identity := domain.ChampSelectIdentity{GameID: gameIDFromRaw(session.GameID)}
+	if session.QueueID != 0 || session.LocalPlayerCellID != 0 || len(session.MyTeam) > 0 || len(session.TheirTeam) > 0 {
+		identity.Fingerprint = champSelectFingerprint(session)
+	}
+	return identity
+}
+
+func champSelectFingerprint(session champSelectSession) string {
 	var builder strings.Builder
 	builder.WriteString("queue:")
 	builder.WriteString(strconv.Itoa(session.QueueID))
@@ -75,6 +97,66 @@ func champSelectSessionKey(session champSelectSession) string {
 	builder.WriteString(":their:")
 	writeSortedCellIDs(&builder, session.TheirTeam)
 	return builder.String()
+}
+
+func parseChampSelectSession(raw json.RawMessage) (champSelectSession, bool) {
+	if len(raw) == 0 {
+		return champSelectSession{}, false
+	}
+
+	var session champSelectSession
+	if err := json.Unmarshal(raw, &session); err != nil {
+		return champSelectSession{}, false
+	}
+	if !champSelectSessionPresent(session) {
+		return champSelectSession{}, false
+	}
+	return session, true
+}
+
+func champSelectSessionPresent(session champSelectSession) bool {
+	return gameIDFromRaw(session.GameID) != "" ||
+		session.QueueID != 0 ||
+		session.LocalPlayerCellID != 0 ||
+		len(session.MyTeam) > 0 ||
+		len(session.TheirTeam) > 0
+}
+
+func localPickObservation(session champSelectSession) (domain.LocalPickState, int) {
+	if session.LocalPlayerCellID <= 0 || len(session.Actions) == 0 {
+		return domain.LocalPickUnknown, 0
+	}
+
+	var actions [][]champSelectAction
+	if err := json.Unmarshal(session.Actions, &actions); err != nil || actions == nil {
+		return domain.LocalPickUnknown, 0
+	}
+
+	member, err := localPlayerFromSession(session)
+	if err != nil {
+		return domain.LocalPickUnknown, 0
+	}
+
+	hoverChampion := 0
+	for _, group := range actions {
+		for _, action := range group {
+			if action.ActorCellID != session.LocalPlayerCellID || action.Type != "pick" {
+				continue
+			}
+			if action.ChampionID > 0 && hoverChampion == 0 {
+				hoverChampion = action.ChampionID
+			}
+			if !action.Completed {
+				continue
+			}
+			if action.ChampionID <= 0 || member.ChampionID <= 0 || action.ChampionID != member.ChampionID {
+				return domain.LocalPickUnknown, 0
+			}
+			return domain.LocalPickLocked, action.ChampionID
+		}
+	}
+
+	return domain.LocalPickUnlocked, hoverChampion
 }
 
 func writeSortedCellIDs(builder *strings.Builder, team []champSelectPlayerSelection) {

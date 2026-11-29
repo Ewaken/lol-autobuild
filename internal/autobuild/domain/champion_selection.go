@@ -5,13 +5,35 @@ type (
 		ID   int
 		Name string
 	}
+	ChampSelectIdentity struct {
+		GameID      string
+		Fingerprint string
+	}
 	ChampSelectState struct {
 		SessionKey     string
+		Identity       ChampSelectIdentity
 		EnemyChampions []ChampionRef
 	}
 )
 
-const MaxMatchupChampionIDs = 5
+type LocalPickState uint8
+
+const (
+	LocalPickUnknown LocalPickState = iota
+	LocalPickUnlocked
+	LocalPickLocked
+)
+
+type SnapshotState uint8
+
+const (
+	SnapshotNotSnapshot SnapshotState = iota
+	SnapshotPresent
+	SnapshotAbsent
+	SnapshotUnknown
+)
+
+const MaxMatchupChampionIDs = 1
 
 func MatchupChampionIDsForRoster(requested []int, roster []ChampionRef, limit int) []int {
 	if limit <= 0 || len(requested) == 0 || len(roster) == 0 {

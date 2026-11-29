@@ -300,41 +300,6 @@ input[type="text"]:focus {
   justify-content: flex-end;
 }
 
-.enemy-selection-toggle {
-  display: inline-grid;
-  position: relative;
-  place-items: center;
-  flex: 0 0 auto;
-  width: 22px;
-  min-width: 22px;
-  height: 22px;
-  min-height: 22px;
-  padding: 0;
-  border-color: var(--line-strong);
-  border-radius: 50%;
-  color: var(--muted);
-  background: var(--surface-soft);
-  font-size: 0;
-  font-weight: 800;
-  line-height: 1;
-}
-
-.enemy-selection-toggle::before {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  font-size: 0.86rem;
-  line-height: 1;
-  content: attr(data-icon);
-  transform: translate(-50%, -52%);
-}
-
-.enemy-selection-toggle:not(:disabled):hover {
-  border-color: var(--blue);
-  color: var(--muted);
-  background: #0d1a20;
-}
-
 .enemy-champion-list {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
@@ -902,10 +867,6 @@ button:focus-visible {
 button:disabled {
   cursor: wait;
   opacity: 0.62;
-}
-
-button.enemy-selection-toggle:disabled {
-  cursor: not-allowed;
 }
 
 button:not(:disabled):hover {

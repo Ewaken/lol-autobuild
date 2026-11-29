@@ -25,7 +25,7 @@ var staticFiles embed.FS
 type App interface {
 	State(ctx context.Context) app.ViewState
 	SaveSettings(ctx context.Context, settings app.Settings) (app.ViewState, app.UserMessage)
-	SetEnemyChampionSelection(ctx context.Context, championIDs []int) app.EnemyChampionSelectionState
+	SetEnemyChampionSelection(ctx context.Context, championIDs []int) (app.EnemyChampionSelectionState, app.UserMessage)
 	LoginCoachlessAuth(ctx context.Context) (app.ViewState, app.UserMessage)
 	LogoutCoachlessAuth(ctx context.Context) (app.ViewState, app.UserMessage)
 	RunSync(ctx context.Context) (app.ViewState, app.UserMessage)
@@ -48,7 +48,7 @@ var i18nAssetPaths = map[string]string{
 }
 
 type enemyChampionSelectionRequest struct {
-	ChampionIDs []int `json:"champion_ids"`
+	ChampionIDs *[]int `json:"champion_ids"`
 }
 
 type staticAsset struct {
@@ -287,8 +287,18 @@ func (s *Server) handleSetEnemyChampionSelection(w http.ResponseWriter, r *http.
 		writeError(w, http.StatusBadRequest, invalidSelectionMessage)
 		return
 	}
+	if req.ChampionIDs == nil {
+		writeError(w, http.StatusBadRequest, invalidSelectionMessage)
+		return
+	}
 
-	writeJSON(w, http.StatusOK, s.app.SetEnemyChampionSelection(r.Context(), req.ChampionIDs))
+	state, errMessage := s.app.SetEnemyChampionSelection(r.Context(), *req.ChampionIDs)
+	if !errMessage.Empty() {
+		writeError(w, http.StatusBadRequest, errMessage)
+		return
+	}
+
+	writeJSON(w, http.StatusOK, state)
 }
 
 func (s *Server) handleCoachlessAuthLogin(w http.ResponseWriter, r *http.Request) {

@@ -23,6 +23,8 @@ type stubApp struct {
 	saved                    app.Settings
 	saveCalls                int
 	selectedEnemyChampionIDs []int
+	enemySelectionState      *app.EnemyChampionSelectionState
+	enemySelectionMessage    app.UserMessage
 	runSyncCalls             int
 	loginCoachlessAuthCalls  int
 	logoutCoachlessAuthCalls int
@@ -44,9 +46,13 @@ func (sa *stubApp) SaveSettings(_ context.Context, settings app.Settings) (s app
 	s = app.ViewState{Settings: settings}
 	return
 }
-func (sa *stubApp) SetEnemyChampionSelection(_ context.Context, championIDs []int) app.EnemyChampionSelectionState {
+func (sa *stubApp) SetEnemyChampionSelection(_ context.Context, championIDs []int) (state app.EnemyChampionSelectionState, msg app.UserMessage) {
 	sa.selectedEnemyChampionIDs = slices.Clone(championIDs)
-	return app.EnemyChampionSelectionState{SelectedEnemyChampionIDs: slices.Clone(championIDs)}
+	state = app.EnemyChampionSelectionState{SelectedEnemyChampionIDs: slices.Clone(championIDs)}
+	if sa.enemySelectionState != nil {
+		state = *sa.enemySelectionState
+	}
+	return state, sa.enemySelectionMessage
 }
 func (sa *stubApp) LoginCoachlessAuth(context.Context) (s app.ViewState, msg app.UserMessage) {
 	sa.loginCoachlessAuthCalls++
@@ -600,6 +606,8 @@ func TestEnemySelectionEndpointErrors(t *testing.T) {
 	}{
 		{name: "requires token", method: http.MethodPost, target: "/api/champ-select/enemy-selection", body: `{}`, wantStatus: http.StatusUnauthorized, wantCode: "ui.invalid_token"},
 		{name: "requires post", method: http.MethodGet, target: "/api/champ-select/enemy-selection?token=test-token", wantStatus: http.StatusMethodNotAllowed, wantCode: "ui.method_not_allowed"},
+		{name: "requires champion ids", method: http.MethodPost, target: "/api/champ-select/enemy-selection?token=test-token", body: `{}`, wantStatus: http.StatusBadRequest, wantCode: "ui.invalid_selection"},
+		{name: "rejects null champion ids", method: http.MethodPost, target: "/api/champ-select/enemy-selection?token=test-token", body: `{"champion_ids":null}`, wantStatus: http.StatusBadRequest, wantCode: "ui.invalid_selection"},
 		{name: "rejects unknown fields", method: http.MethodPost, target: "/api/champ-select/enemy-selection?token=test-token", body: `{"unknown":true}`, wantStatus: http.StatusBadRequest, wantCode: "ui.invalid_selection"},
 	}
 
@@ -620,6 +628,63 @@ func TestEnemySelectionEndpointErrors(t *testing.T) {
 				t.Fatalf("error_code = %q, want %q", body["error_code"], tt.wantCode)
 			}
 		})
+	}
+}
+
+func TestEnemySelectionEndpointAcceptsEmptySelection(t *testing.T) {
+	recApp := &stubApp{}
+	server, err := NewServer(Options{
+		App:         recApp,
+		OpenBrowser: func(string) error { return nil },
+		Token:       "test-token",
+		Out:         io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/champ-select/enemy-selection?token=test-token", strings.NewReader(`{"champion_ids":[]}`))
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST enemy selection status = %d, want %d: %s", rec.Code, http.StatusOK, rec.Body.String())
+	}
+	if recApp.selectedEnemyChampionIDs == nil || len(recApp.selectedEnemyChampionIDs) != 0 {
+		t.Fatalf("selected ids = %+v, want empty non-nil", recApp.selectedEnemyChampionIDs)
+	}
+}
+
+func TestEnemySelectionEndpointPropagatesAppMessage(t *testing.T) {
+	recApp := &stubApp{
+		enemySelectionMessage: app.UserMessage{
+			Code: "enemy.selection_invalid",
+			Text: "Select one visible enemy champion.",
+		},
+	}
+	server, err := NewServer(Options{
+		App:         recApp,
+		OpenBrowser: func(string) error { return nil },
+		Token:       "test-token",
+		Out:         io.Discard,
+	})
+	if err != nil {
+		t.Fatalf("NewServer() error = %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/champ-select/enemy-selection?token=test-token", strings.NewReader(`{"champion_ids":[20]}`))
+	rec := httptest.NewRecorder()
+	server.Handler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("POST enemy selection status = %d, want %d: %s", rec.Code, http.StatusBadRequest, rec.Body.String())
+	}
+	var body map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+		t.Fatalf("decode body: %v", err)
+	}
+	if body["error_code"] != "enemy.selection_invalid" || body["error"] != "Select one visible enemy champion." {
+		t.Fatalf("body = %+v", body)
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 
 type LCUClient interface {
 	DetectSelection(ctx context.Context) (domain.DetectedSelection, error)
+	ChampSelectSnapshot(ctx context.Context) (domain.ChampSelectState, domain.SnapshotState, error)
 	ApplyItemSet(ctx context.Context, req domain.ApplyItemSetRequest) error
 	ApplyRunePage(ctx context.Context, req domain.ApplyRunePageRequest) error
 	ApplySummonerSpells(ctx context.Context, req domain.ApplySummonerSpellsRequest) error

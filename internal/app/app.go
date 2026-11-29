@@ -66,12 +66,18 @@ type App struct {
 	cfg            RuntimeConfig
 
 	syncRunning      bool
+	syncGate         chan struct{}
+	selectionRevision uint64
+	selectionChanges chan uint64
+	selectionChangesWatcherID int
 	watcherStarting  bool
 	watcherRunning   bool
 	watcherID        int
 	cancelWatcher    context.CancelFunc
 	watcherConfig    RuntimeConfig
 	watcherConfigSet bool
+	watcherGeneration uint64
+	watcherIdentity   domain.ChampSelectIdentity
 	updateState      UpdateState
 
 	lastError       *MessageDescriptor
@@ -80,6 +86,7 @@ type App struct {
 	lastSyncAt      time.Time
 
 	champSelectSessionKey    string
+	champSelectIdentity      domain.ChampSelectIdentity
 	enemyChampions           []ChampionRef
 	selectedEnemyChampionIDs []int
 }
@@ -101,6 +108,7 @@ func New(opts Options) (*App, error) {
 		configStore:    opts.ConfigStore,
 		messageFromErr: opts.MessageFromError,
 		cfg:            normalizeConfig(opts.RuntimeConfig),
+		syncGate:       make(chan struct{}, 1),
 		updateState: UpdateState{
 			Status:         UpdateStatusIdle,
 			CurrentVersion: opts.UpdateChecker.CurrentVersion(),
@@ -235,17 +243,63 @@ func (a *App) observeChampSelectState(state domain.ChampSelectState) ChampSelect
 
 	if state.SessionKey == "" {
 		a.enemyChampions = nil
+		a.champSelectSessionKey = ""
+		a.champSelectIdentity = domain.ChampSelectIdentity{}
+		a.clearSelectionLocked()
 		return a.champSelectStateLocked()
 	}
 
-	if a.champSelectSessionKey != state.SessionKey {
-		a.champSelectSessionKey = state.SessionKey
+	if a.champSelectSessionKey != state.SessionKey && !sameAppSession(a.champSelectIdentity, state.Identity) {
 		a.selectedEnemyChampionIDs = nil
+		a.selectionRevision++
 	}
 
+	a.champSelectSessionKey = state.SessionKey
+	a.champSelectIdentity = state.Identity
 	a.enemyChampions = appChampionRefsFromDomain(state.EnemyChampions)
-	a.selectedEnemyChampionIDs = selectedEnemyChampionIDs(a.selectedEnemyChampionIDs, a.enemyChampions)
 	return a.champSelectStateLocked()
+}
+
+func (a *App) clearSelectionLocked() {
+	if len(a.selectedEnemyChampionIDs) == 0 {
+		return
+	}
+	a.selectedEnemyChampionIDs = nil
+	a.selectionRevision++
+}
+
+func (a *App) clearSelectionAndPublishLocked() {
+	if len(a.selectedEnemyChampionIDs) == 0 {
+		return
+	}
+	a.selectedEnemyChampionIDs = nil
+	a.publishSelectionLocked()
+}
+
+func (a *App) publishSelectionLocked() {
+	a.selectionRevision++
+	if !a.watcherRunning || a.selectionChanges == nil || a.selectionChangesWatcherID != a.watcherID {
+		return
+	}
+	select {
+	case a.selectionChanges <- a.selectionRevision:
+	default:
+	}
+}
+
+func sameAppSession(a, b domain.ChampSelectIdentity) bool {
+	if a == b {
+		return true
+	}
+	return a.Fingerprint != "" && a.Fingerprint == b.Fingerprint && (a.GameID == "" || b.GameID == "")
+}
+
+func cloneSelectedEnemyChampionIDs(in []int) []int {
+	out := slices.Clone(in)
+	if out == nil {
+		return []int{}
+	}
+	return out
 }
 
 func (a *App) champSelectStateLocked() ChampSelectState {
@@ -256,7 +310,13 @@ func (a *App) champSelectStateLocked() ChampSelectState {
 
 	return ChampSelectState{
 		EnemyChampions:           enemyChampions,
-		SelectedEnemyChampionIDs: selectedEnemyChampionIDs(a.selectedEnemyChampionIDs, a.enemyChampions),
+		SelectedEnemyChampionIDs: cloneSelectedEnemyChampionIDs(a.selectedEnemyChampionIDs),
+	}
+}
+
+func (a *App) enemyChampionSelectionStateLocked() EnemyChampionSelectionState {
+	return EnemyChampionSelectionState{
+		SelectedEnemyChampionIDs: cloneSelectedEnemyChampionIDs(a.selectedEnemyChampionIDs),
 	}
 }
 
@@ -274,45 +334,45 @@ func appChampionRefsFromDomain(in []domain.ChampionRef) []ChampionRef {
 	return out
 }
 
-func selectedEnemyChampionIDs(requested []int, enemies []ChampionRef) []int {
-	selected := domain.MatchupChampionIDsForRoster(requested, domainChampionRefsFromApp(enemies), domain.MaxMatchupChampionIDs)
-	if len(selected) == 0 {
-		return []int{}
-	}
-	return selected
-}
-
-func domainChampionRefsFromApp(in []ChampionRef) []domain.ChampionRef {
-	out := make([]domain.ChampionRef, 0, len(in))
-	for _, champion := range in {
-		if champion.ID <= 0 {
-			continue
-		}
-		out = append(out, domain.ChampionRef{ID: champion.ID, Name: champion.Name})
-	}
-	return out
-}
-
-func (a *App) SetEnemyChampionSelection(ctx context.Context, championIDs []int) EnemyChampionSelectionState {
+func (a *App) SetEnemyChampionSelection(ctx context.Context, championIDs []int) (EnemyChampionSelectionState, UserMessage) {
 	cfg := a.configSnapshot()
 	if a.champSelect == nil || !cfg.Settings.LCUEnabled {
-		_ = a.clearVisibleEnemyChampions()
-	} else {
-		_, _ = a.observeChampSelectFromProvider(ctx, cfg)
+		a.mu.Lock()
+		defer a.mu.Unlock()
+
+		a.enemyChampions = nil
+		if len(championIDs) > 0 {
+			return a.enemyChampionSelectionStateLocked(), enemySelectionInvalidMessage()
+		}
+		a.clearSelectionAndPublishLocked()
+		return a.enemyChampionSelectionStateLocked(), UserMessage{}
 	}
+
+	_, _ = a.observeChampSelectFromProvider(ctx, cfg)
 
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
-	a.selectedEnemyChampionIDs = selectedEnemyChampionIDs(championIDs, a.enemyChampions)
-	selected := slices.Clone(a.selectedEnemyChampionIDs)
-	if len(selected) == 0 {
-		selected = []int{}
+	if len(championIDs) == 0 {
+		a.clearSelectionAndPublishLocked()
+		return a.enemyChampionSelectionStateLocked(), UserMessage{}
+	}
+	if len(championIDs) != 1 || championIDs[0] <= 0 {
+		return a.enemyChampionSelectionStateLocked(), enemySelectionInvalidMessage()
+	}
+	if !slices.ContainsFunc(a.enemyChampions, func(champion ChampionRef) bool {
+		return champion.ID == championIDs[0]
+	}) {
+		return a.enemyChampionSelectionStateLocked(), enemySelectionInvalidMessage()
 	}
 
-	return EnemyChampionSelectionState{
-		SelectedEnemyChampionIDs: selected,
+	next := []int{championIDs[0]}
+	if slices.Equal(a.selectedEnemyChampionIDs, next) {
+		return a.enemyChampionSelectionStateLocked(), UserMessage{}
 	}
+	a.selectedEnemyChampionIDs = next
+	a.publishSelectionLocked()
+	return a.enemyChampionSelectionStateLocked(), UserMessage{}
 }
 
 func (a *App) selectedEnemyChampionIDsForRequest(ctx context.Context, cfg RuntimeConfig) []int {
@@ -490,8 +550,19 @@ func (a *App) StartWatcher(ctx context.Context) (ViewState, UserMessage) {
 
 func (a *App) runWatcher(ctx context.Context, watcherID int, svc autobuild.Service, cfg RuntimeConfig) {
 	req := watchRequestFromConfig(cfg, func() []int { return a.selectedEnemyChampionIDsForRequest(ctx, cfg) })
+	a.mu.Lock()
+	if a.watcherRunning && a.watcherID == watcherID {
+		req.SelectionChanges = a.selectionChanges
+	}
+	a.mu.Unlock()
 	req.OnCycle = func(c autobuild.WatchCycle) { a.observeWatchCycle(watcherID, c) }
 	req.OnNotice = func(n autobuild.WatchNotice) { a.observeWatchNotice(watcherID, n) }
+	req.OnSessionChange = func(identity domain.ChampSelectIdentity, generation uint64) {
+		a.observeWatchSession(watcherID, identity, generation)
+	}
+	req.RunSync = func(ctx context.Context, request autobuild.WatchSyncRequest) (autobuild.SyncResult, uint64, error) {
+		return a.runWatcherSync(ctx, watcherID, svc, cfg, request)
+	}
 
 	err := svc.Watch(ctx, req)
 
@@ -506,6 +577,8 @@ func (a *App) runWatcher(ctx context.Context, watcherID int, svc autobuild.Servi
 	a.watcherRunning = false
 	a.watcherConfig = RuntimeConfig{}
 	a.watcherConfigSet = false
+	a.selectionChanges = nil
+	a.selectionChangesWatcherID = 0
 
 	if err != nil && ctx.Err() == nil {
 		a.setLastErrorLocked(a.messageFromErr(err))
@@ -540,6 +613,8 @@ func (a *App) startReservedWatcher(watcherID int, cfg RuntimeConfig) (watcherCtx
 	a.watcherRunning = true
 	a.watcherConfig = cloneRuntimeConfig(cfg)
 	a.watcherConfigSet = true
+	a.selectionChanges = make(chan uint64, 1)
+	a.selectionChangesWatcherID = watcherID
 
 	return watcherCtx, true
 }
@@ -552,14 +627,14 @@ func (a *App) observeWatchCycle(watchID int, c autobuild.WatchCycle) {
 		return
 	}
 
-	if c.Err != nil {
-		a.setLastErrorLocked(a.messageFromErr(c.Err))
-		return
-	}
-
 	if c.Result != nil {
 		a.lastSync = syncSummaryFromResult(*c.Result)
 		a.lastSyncAt = time.Now().UTC()
+	}
+
+	if c.Err != nil {
+		a.setLastErrorLocked(a.messageFromErr(c.Err))
+		return
 	}
 
 	a.setLastErrorLocked(UserMessage{})
@@ -634,6 +709,8 @@ func (a *App) StopWatcher(ctx context.Context) ViewState {
 	a.watcherRunning = false
 	a.watcherConfig = RuntimeConfig{}
 	a.watcherConfigSet = false
+	a.selectionChanges = nil
+	a.selectionChangesWatcherID = 0
 	a.mu.Unlock()
 
 	if cancel != nil {
@@ -660,13 +737,117 @@ func (a *App) releaseWatcher(watcherID int, err error) {
 	a.watcherRunning = false
 	a.watcherConfig = RuntimeConfig{}
 	a.watcherConfigSet = false
+	a.selectionChanges = nil
+	a.selectionChangesWatcherID = 0
 
 	if err != nil {
 		a.setLastErrorLocked(a.messageFromErr(err))
 	}
 }
 
+func (a *App) tryAcquireSync() bool {
+	select {
+	case a.syncGate <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+func (a *App) acquireSync(ctx context.Context) bool {
+	select {
+	case a.syncGate <- struct{}{}:
+		return true
+	case <-ctx.Done():
+		return false
+	}
+}
+
+func (a *App) releaseSync() {
+	<-a.syncGate
+}
+
+func (a *App) selectionGuard(revision uint64, identity domain.ChampSelectIdentity, watcherID int, generation uint64) func(context.Context, domain.DetectedSelection) error {
+	return func(_ context.Context, fresh domain.DetectedSelection) error {
+		if identity != (domain.ChampSelectIdentity{}) && !sameAppSession(identity, fresh.Identity) {
+			return autobuild.ErrSelectionChanged
+		}
+
+		a.mu.Lock()
+		defer a.mu.Unlock()
+
+		if a.selectionRevision != revision {
+			return autobuild.ErrSelectionChanged
+		}
+		if identity != (domain.ChampSelectIdentity{}) && !sameAppSession(identity, a.champSelectIdentity) {
+			return autobuild.ErrSelectionChanged
+		}
+		if watcherID != 0 && (!a.watcherRunning || a.watcherID != watcherID || a.watcherGeneration != generation) {
+			return autobuild.ErrSelectionChanged
+		}
+		return nil
+	}
+}
+
+func (a *App) runWatcherSync(ctx context.Context, watcherID int, svc autobuild.Service, cfg RuntimeConfig, request autobuild.WatchSyncRequest) (autobuild.SyncResult, uint64, error) {
+	if !a.acquireSync(ctx) {
+		return autobuild.SyncResult{}, request.SelectionRevision, context.Canceled
+	}
+	defer a.releaseSync()
+
+	a.mu.Lock()
+	if !a.watcherRunning || a.watcherID != watcherID || a.watcherGeneration != request.SessionGeneration {
+		a.mu.Unlock()
+		return autobuild.SyncResult{}, request.SelectionRevision, context.Canceled
+	}
+	matchupIDs := slices.Clone(a.selectedEnemyChampionIDs)
+	revision := a.selectionRevision
+	identity := a.champSelectIdentity
+	a.syncRunning = true
+	a.setLastErrorLocked(UserMessage{})
+	a.mu.Unlock()
+
+	req := syncRequestFromSettings(cfg.Settings, matchupIDs)
+	req.BeforeApply = a.selectionGuard(revision, identity, watcherID, request.SessionGeneration)
+	result, err := svc.Sync(ctx, req)
+
+	a.mu.Lock()
+	a.syncRunning = false
+	a.mu.Unlock()
+
+	return result, revision, err
+}
+
+func (a *App) observeWatchSession(watcherID int, identity domain.ChampSelectIdentity, generation uint64) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	if !a.watcherRunning || a.watcherID != watcherID {
+		return
+	}
+	if generation < a.watcherGeneration {
+		return
+	}
+	if generation == a.watcherGeneration && !sameAppSession(a.watcherIdentity, identity) {
+		return
+	}
+
+	previousGeneration := a.watcherGeneration
+	previousIdentity := a.watcherIdentity
+	a.watcherGeneration = generation
+	a.watcherIdentity = identity
+	a.champSelectIdentity = identity
+	if previousGeneration != 0 && !sameAppSession(previousIdentity, identity) {
+		a.clearSelectionLocked()
+	}
+}
+
 func (a *App) RunSync(ctx context.Context) (ViewState, UserMessage) {
+	if !a.tryAcquireSync() {
+		return ViewState{}, syncAlreadyRunningMessage()
+	}
+	defer a.releaseSync()
+
 	cfg, alreadySyncing := a.beginSync()
 	if alreadySyncing {
 		return ViewState{}, syncAlreadyRunningMessage()
@@ -678,7 +859,15 @@ func (a *App) RunSync(ctx context.Context) (ViewState, UserMessage) {
 		return ViewState{}, a.messageFromErr(err)
 	}
 
-	result, err := svc.Sync(ctx, syncRequestFromSettings(cfg.Settings, a.selectedEnemyChampionIDsForRequest(ctx, cfg)))
+	matchupIDs := a.selectedEnemyChampionIDsForRequest(ctx, cfg)
+	a.mu.Lock()
+	revision := a.selectionRevision
+	identity := a.champSelectIdentity
+	a.mu.Unlock()
+
+	req := syncRequestFromSettings(cfg.Settings, matchupIDs)
+	req.BeforeApply = a.selectionGuard(revision, identity, 0, 0)
+	result, err := svc.Sync(ctx, req)
 	a.finishSync(&result, err)
 	if err != nil {
 		return ViewState{}, a.messageFromErr(err)
@@ -707,6 +896,10 @@ func (a *App) finishSync(res *autobuild.SyncResult, err error) {
 	a.syncRunning = false
 
 	if err != nil {
+		if res != nil && syncResultHasAppliedWrites(*res) {
+			a.lastSync = syncSummaryFromResult(*res)
+			a.lastSyncAt = time.Now().UTC()
+		}
 		a.setLastErrorLocked(a.messageFromErr(err))
 		return
 	}
@@ -718,6 +911,10 @@ func (a *App) finishSync(res *autobuild.SyncResult, err error) {
 	}
 	a.lastSyncAt = time.Now().UTC()
 	a.setLastErrorLocked(UserMessage{})
+}
+
+func syncResultHasAppliedWrites(res autobuild.SyncResult) bool {
+	return res.ItemSetApplied || res.RunePageApplied || res.SpellsApplied
 }
 
 func cloneSyncSummary(res *SyncSummary) *SyncSummary {
@@ -736,6 +933,8 @@ func syncSummaryFromResult(res autobuild.SyncResult) *SyncSummary {
 		DetectedChampionName: res.DetectedChampionName,
 		DetectedPosition:     res.DetectedPosition,
 		DetectedQueueID:      res.DetectedQueueID,
+		RecommendationSource: res.RecommendationSource,
+		MatchupChampionID:    res.MatchupChampionID,
 		ItemSetApplied:       res.ItemSetApplied,
 		RunePageApplied:      res.RunePageApplied,
 		SpellsApplied:        res.SpellsApplied,
@@ -756,6 +955,9 @@ func syncWarningDescriptorsFromText(warnings []string) []MessageDescriptor {
 }
 
 func syncWarningDescriptorFromText(warning string) MessageDescriptor {
+	if strings.HasPrefix(warning, autobuild.MatchupFallbackWarning) {
+		return MessageDescriptor{Key: MessageCodeSyncMatchupFallback, Fallback: warning}
+	}
 	switch warning {
 	case autobuild.RunePageLimitReachedWarning:
 		return MessageDescriptor{Key: MessageCodeSyncRunePageLimitReached, Fallback: warning}

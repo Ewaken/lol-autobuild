@@ -208,48 +208,53 @@ func (c *Client) consumeEventStream(ctx context.Context, conn *websocket.Conn, o
 }
 
 func (c *Client) emitSessionSnapshot(ctx context.Context, info connectionInfo, source string, connectionID int, out chan<- domain.LCUEvent, notices chan<- domain.LCUWatchNotice) bool {
-	raw, err := c.fetchChampSelectSessionEventData(ctx, info)
+	raw, snapshotState, err := c.fetchChampSelectSnapshot(ctx, info)
 	if err != nil {
-		return emitWatchNotice(ctx, notices, domain.LCUWatchNotice{
+		if !emitWatchNotice(ctx, notices, domain.LCUWatchNotice{
 			Kind:         domain.LCUWatchNoticeSnapshotWaiting,
 			Message:      "Champ select snapshot is unavailable; waiting for websocket events.",
 			Err:          err,
 			Source:       source,
 			URI:          champSelectSessionPath,
 			ConnectionID: connectionID,
-		})
+		}) {
+			return false
+		}
+	} else {
+		phase := champSelectPhase(raw)
+		notice := domain.LCUWatchNotice{
+			Kind:         domain.LCUWatchNoticeSnapshotWaiting,
+			Message:      "Champ select snapshot loaded; waiting for a local pick.",
+			Source:       source,
+			URI:          champSelectSessionPath,
+			Phase:        phase,
+			ConnectionID: connectionID,
+		}
+		if !emitWatchNotice(ctx, notices, notice) {
+			return false
+		}
 	}
 
-	phase := champSelectPhase(raw)
-	notice := domain.LCUWatchNotice{
-		Kind:         domain.LCUWatchNoticeSnapshotWaiting,
-		Message:      "Champ select snapshot is not finalized; waiting for websocket events.",
-		Source:       source,
-		URI:          champSelectSessionPath,
-		Phase:        phase,
-		ConnectionID: connectionID,
+	event := domain.LCUEvent{
+		EventType:     snapshotEventType,
+		URI:           champSelectSessionPath,
+		Source:        domain.LCUEventSourceSnapshot,
+		ConnectionID:  connectionID,
+		SnapshotState: snapshotState,
 	}
-	if strings.EqualFold(strings.TrimSpace(phase), "FINALIZATION") {
-		notice.Kind = domain.LCUWatchNoticeSnapshotFinalization
-		notice.Message = "Champ select snapshot is finalized."
-	}
-	if !emitWatchNotice(ctx, notices, notice) {
-		return false
-	}
-
-	if notice.Kind != domain.LCUWatchNoticeSnapshotFinalization {
-		return true
+	if snapshotState == domain.SnapshotPresent {
+		event.ChampSelectPhase = champSelectPhase(raw)
+		if session, ok := parseChampSelectSession(raw); ok {
+			event.Identity = champSelectIdentity(session)
+			event.LocalPickState, event.LocalPickChampionID = localPickObservation(session)
+		} else {
+			event.Identity.GameID = champSelectGameID(raw)
+		}
+		event.GameID = event.Identity.GameID
 	}
 
 	select {
-	case out <- domain.LCUEvent{
-		EventType:        snapshotEventType,
-		URI:              champSelectSessionPath,
-		Source:           domain.LCUEventSourceSnapshot,
-		ConnectionID:     connectionID,
-		ChampSelectPhase: phase,
-		GameID:           champSelectGameID(raw),
-	}:
+	case out <- event:
 		return true
 	case <-ctx.Done():
 		return false
@@ -319,11 +324,27 @@ func decodeEvent(payload []byte) (domain.LCUEvent, bool, error) {
 		data = json.RawMessage("null")
 	}
 
+	identity := domain.ChampSelectIdentity{}
+	pickState := domain.LocalPickUnknown
+	pickChampion := 0
+	if session, ok := parseChampSelectSession(data); ok {
+		identity = champSelectIdentity(session)
+		pickState, pickChampion = localPickObservation(session)
+	}
+
+	gameID := identity.GameID
+	if gameID == "" {
+		gameID = champSelectGameID(data)
+	}
+
 	return domain.LCUEvent{
-		EventType:        strings.TrimSpace(envelope.EventType),
-		URI:              strings.TrimSpace(envelope.URI),
-		ChampSelectPhase: champSelectPhase(data),
-		GameID:           champSelectGameID(data),
+		EventType:           strings.TrimSpace(envelope.EventType),
+		URI:                 strings.TrimSpace(envelope.URI),
+		ChampSelectPhase:    champSelectPhase(data),
+		GameID:              gameID,
+		Identity:            identity,
+		LocalPickState:      pickState,
+		LocalPickChampionID: pickChampion,
 	}, true, nil
 }
 

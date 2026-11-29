@@ -379,7 +379,6 @@ func TestSyncUsesAdvancedCoachlessFilters(t *testing.T) {
 		PatchAdditions:     PatchAdditionsDefault,
 		LeagueTierPreset:   LeagueTierPresetDiamondPlus,
 		Regions:            []int{CoachlessRegionNA, CoachlessRegionBR, CoachlessRegionNA},
-		MatchupChampionIDs: []int{60, 20, 0, 20, 10, 30, 40, 50},
 		ApplyItems:         true,
 		ApplyRunes:         true,
 		ApplySpells:        true,
@@ -406,8 +405,8 @@ func TestSyncUsesAdvancedCoachlessFilters(t *testing.T) {
 	if !slices.Equal(gotFilters.Regions, []int{CoachlessRegionBR, CoachlessRegionNA}) {
 		t.Fatalf("regions = %#v, want %#v", gotFilters.Regions, []int{CoachlessRegionBR, CoachlessRegionNA})
 	}
-	if !slices.Equal(gotFilters.MatchupChampionIDs, []int{10, 20, 30, 40, 60}) {
-		t.Fatalf("matchups = %#v, want filtered roster order", gotFilters.MatchupChampionIDs)
+	if len(gotFilters.MatchupChampionIDs) != 0 {
+		t.Fatalf("matchups = %#v, want none", gotFilters.MatchupChampionIDs)
 	}
 }
 

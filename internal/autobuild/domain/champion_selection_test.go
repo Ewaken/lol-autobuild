@@ -12,7 +12,7 @@ func TestMatchupChampionIDsForRosterCapsBeforeRosterOrder(t *testing.T) {
 	roster := []ChampionRef{{ID: 10}, {ID: 20}, {ID: 30}, {ID: 40}, {ID: 50}, {ID: 60}}
 
 	got := MatchupChampionIDsForRoster(requested, roster, MaxMatchupChampionIDs)
-	want := []int{10, 20, 30, 40, 60}
+	want := []int{60}
 	if !slices.Equal(got, want) {
 		t.Fatalf("MatchupChampionIDsForRoster() = %+v, want %+v", got, want)
 	}
@@ -25,7 +25,7 @@ func TestMatchupChampionIDsForRosterFiltersInvalidAndDuplicateIDs(t *testing.T) 
 	roster := []ChampionRef{{ID: 20}, {ID: 0}, {ID: 20}, {ID: 10}}
 
 	got := MatchupChampionIDsForRoster(requested, roster, MaxMatchupChampionIDs)
-	want := []int{20, 10}
+	want := []int{20}
 	if !slices.Equal(got, want) {
 		t.Fatalf("MatchupChampionIDsForRoster() = %+v, want %+v", got, want)
 	}

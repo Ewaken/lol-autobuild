@@ -13,6 +13,8 @@ const (
 	MessageCodeCoachlessAuthUnavailable        = "coachless.auth_unavailable"
 	MessageCodeSyncAlreadyRunning              = "sync.already_running"
 	MessageCodeSyncRunePageLimitReached        = "sync.rune_page_limit_reached"
+	MessageCodeSyncMatchupFallback             = "sync.matchup_fallback"
+	MessageCodeEnemySelectionInvalid           = "enemy.selection_invalid"
 	MessageCodeWatcherPreStartFailed           = "watch.pre_start_failed"
 	MessageCodeWatcherStartFailed              = "watch.start_failed"
 	MessageCodeWatchNoticeConnected            = "watch.notice.connected"
@@ -54,6 +56,10 @@ func userMessageFromErr(err error) UserMessage {
 
 func syncAlreadyRunningMessage() UserMessage {
 	return UserMessage{Code: MessageCodeSyncAlreadyRunning, Text: "Another sync is already running"}
+}
+
+func enemySelectionInvalidMessage() UserMessage {
+	return UserMessage{Code: MessageCodeEnemySelectionInvalid, Text: "Select one visible enemy champion."}
 }
 
 func watcherPreStartFailedMessage() UserMessage {

@@ -34,21 +34,28 @@ type ApplySummonerSpellsRequest struct {
 }
 
 type DetectedSelection struct {
-	ChampionID     int
-	ChampionName   string
-	Position       Position
-	QueueID        int
-	IsAutofilled   bool
-	EnemyChampions []ChampionRef
+	ChampionID      int
+	ChampionName    string
+	Position        Position
+	QueueID         int
+	IsAutofilled    bool
+	Identity        ChampSelectIdentity
+	CurrentSpell1ID int
+	CurrentSpell2ID int
+	EnemyChampions  []ChampionRef
 }
 
 type LCUEvent struct {
-	EventType        string
-	URI              string
-	Source           LCUEventSource
-	ConnectionID     int
-	ChampSelectPhase string
-	GameID           string
+	EventType           string
+	URI                 string
+	Source              LCUEventSource
+	ConnectionID        int
+	ChampSelectPhase    string
+	GameID              string
+	Identity            ChampSelectIdentity
+	LocalPickState      LocalPickState
+	LocalPickChampionID int
+	SnapshotState       SnapshotState
 }
 
 type LCUEventSource string

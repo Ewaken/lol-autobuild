@@ -42,7 +42,6 @@ const ids = {
   enemyChampionList: document.getElementById("enemyChampionList"),
   enemyChampionEmpty: document.getElementById("enemyChampionEmpty"),
   enemySelectionCount: document.getElementById("enemySelectionCount"),
-  enemySelectionToggleButton: document.getElementById("enemySelectionToggleButton"),
   coachlessAuthStatus: document.getElementById("coachlessAuthStatus"),
   coachlessAuthPlan: document.getElementById("coachlessAuthPlan"),
   coachlessAuthExpires: document.getElementById("coachlessAuthExpires"),
@@ -87,6 +86,7 @@ let autoSaveInFlight = null;
 let actionInFlight = false;
 let selectedEnemyChampionIDs = [];
 let enemySelectionSubmitting = false;
+let enemySelectionDesired = null;
 
 let formsLoaded = false;
 
@@ -285,7 +285,7 @@ async function api(path, options = {}) {
 }
 
 const patchRangeValues = ["auto", "0", "1", "2", "3", "4"];
-const maxEnemyChampionSelections = 5;
+const maxEnemyChampionSelections = 1;
 const leagueTierPresets = [
   { value: "gold_plus", key: "settings.rank_gold_plus", letter: "G", className: "rank-gold" },
   { value: "platinum_plus", key: "settings.rank_platinum_plus", letter: "P", className: "rank-platinum" },
@@ -717,57 +717,20 @@ function initialForChampion(champion) {
 function selectedEnemyIDsForRender(champSelect = {}) {
   const enemies = Array.isArray(champSelect.enemy_champions) ? champSelect.enemy_champions : [];
   const enemyIDs = new Set(enemies.map(champion => Number(champion.id)).filter(id => Number.isInteger(id) && id > 0));
-  const sourceIDs = enemySelectionSubmitting ? selectedEnemyChampionIDs : champSelect.selected_enemy_champion_ids;
+  const sourceIDs = enemySelectionSubmitting || enemySelectionDesired !== null ? selectedEnemyChampionIDs : champSelect.selected_enemy_champion_ids;
   return uniquePositiveIDs(sourceIDs).filter(id => enemyIDs.has(id)).slice(0, maxEnemyChampionSelections);
-}
-
-function visibleEnemyChampionIDs(champSelect = {}) {
-  const enemies = Array.isArray(champSelect.enemy_champions) ? champSelect.enemy_champions : [];
-  const out = [];
-  const seen = new Set();
-  for (const champion of enemies) {
-    const id = Number(champion && champion.id);
-    if (!Number.isInteger(id) || id <= 0 || seen.has(id)) {
-      continue;
-    }
-    seen.add(id);
-    out.push(id);
-    if (out.length === maxEnemyChampionSelections) {
-      break;
-    }
-  }
-  return out;
-}
-
-function allVisibleEnemyChampionsSelected(champSelect = {}) {
-  const visibleIDs = visibleEnemyChampionIDs(champSelect);
-  if (visibleIDs.length === 0) {
-    return false;
-  }
-
-  const selectedSet = new Set(selectedEnemyChampionIDs);
-  return visibleIDs.every(id => selectedSet.has(id));
 }
 
 function renderEnemyChampionSelector(champSelect = {}) {
   const enemies = Array.isArray(champSelect.enemy_champions) ? champSelect.enemy_champions : [];
   selectedEnemyChampionIDs = selectedEnemyIDsForRender(champSelect);
   const selectedSet = new Set(selectedEnemyChampionIDs);
-  const visibleIDs = visibleEnemyChampionIDs(champSelect);
-  const allVisibleSelected = allVisibleEnemyChampionsSelected(champSelect);
-  const toggleLabelKey = allVisibleSelected ? "settings.enemy_clear_visible_aria" : "settings.enemy_select_visible_aria";
-  const toggleLabel = t(toggleLabelKey);
 
   ids.enemySelectionCount.textContent = t("settings.enemy_selected_count", {
     count: selectedEnemyChampionIDs.length,
     max: maxEnemyChampionSelections
   });
   ids.enemyChampionEmpty.hidden = enemies.length > 0;
-  ids.enemySelectionToggleButton.disabled = enemySelectionSubmitting || visibleIDs.length === 0;
-  ids.enemySelectionToggleButton.textContent = allVisibleSelected ? "-" : "+";
-  ids.enemySelectionToggleButton.dataset.icon = allVisibleSelected ? "-" : "+";
-  ids.enemySelectionToggleButton.setAttribute("aria-label", toggleLabel);
-  ids.enemySelectionToggleButton.title = toggleLabel;
 
   const buttons = enemies.map(champion => {
     const championID = Number(champion.id);
@@ -777,7 +740,6 @@ function renderEnemyChampionSelector(champSelect = {}) {
     button.className = `enemy-champion${selected ? " is-selected" : ""}`;
     button.dataset.championId = String(championID);
     button.setAttribute("aria-pressed", String(selected));
-    button.disabled = enemySelectionSubmitting || (!selected && selectedEnemyChampionIDs.length >= maxEnemyChampionSelections);
 
     const icon = document.createElement("span");
     icon.className = "enemy-champion-icon";
@@ -814,43 +776,54 @@ function renderEnemyChampionSelector(champSelect = {}) {
   ids.enemyChampionList.replaceChildren(...buttons);
 }
 
-async function setEnemyChampionSelection(nextIDs) {
+function setEnemyChampionSelection(nextIDs) {
+  enemySelectionDesired = uniquePositiveIDs(nextIDs).slice(0, maxEnemyChampionSelections);
+  selectedEnemyChampionIDs = enemySelectionDesired;
+  renderEnemyChampionSelector(currentState && currentState.champ_select ? currentState.champ_select : {});
+  return flushEnemyChampionSelection();
+}
+
+async function flushEnemyChampionSelection() {
   if (enemySelectionSubmitting) {
     return;
   }
 
   enemySelectionSubmitting = true;
-  selectedEnemyChampionIDs = uniquePositiveIDs(nextIDs).slice(0, maxEnemyChampionSelections);
-  renderEnemyChampionSelector(currentState && currentState.champ_select ? currentState.champ_select : {});
-
   try {
-    const selection = await api("/api/champ-select/enemy-selection", {
-      method: "POST",
-      body: JSON.stringify({ champion_ids: selectedEnemyChampionIDs })
-    });
+    while (enemySelectionDesired !== null) {
+      const nextIDs = enemySelectionDesired;
+      enemySelectionDesired = null;
+      try {
+        const selection = await api("/api/champ-select/enemy-selection", {
+          method: "POST",
+          body: JSON.stringify({ champion_ids: nextIDs })
+        });
 
-    selectedEnemyChampionIDs = uniquePositiveIDs(selection.selected_enemy_champion_ids);
-    if (currentState && currentState.champ_select) {
-      currentState.champ_select.selected_enemy_champion_ids = selectedEnemyChampionIDs;
+        if (enemySelectionDesired === null) {
+          selectedEnemyChampionIDs = uniquePositiveIDs(selection.selected_enemy_champion_ids).slice(0, maxEnemyChampionSelections);
+          if (currentState && currentState.champ_select) {
+            currentState.champ_select.selected_enemy_champion_ids = selectedEnemyChampionIDs;
+          }
+        }
+      } catch (error) {
+        if (enemySelectionDesired === null) {
+          setMessage({ key: error.code, fallback: error.fallback || error.message }, true);
+          await loadState().catch(() => { });
+          if (currentState && currentState.champ_select) {
+            selectedEnemyChampionIDs = uniquePositiveIDs(currentState.champ_select.selected_enemy_champion_ids).slice(0, maxEnemyChampionSelections);
+          }
+        }
+      }
     }
-  } catch (error) {
-    setMessage({ key: error.code, fallback: error.fallback || error.message }, true);
+  } finally {
     enemySelectionSubmitting = false;
-    await loadState().catch(() => { });
-    return;
-  }
-
-  enemySelectionSubmitting = false;
-  if (currentState && currentState.champ_select) {
-    renderEnemyChampionSelector(currentState.champ_select);
+    if (currentState && currentState.champ_select) {
+      renderEnemyChampionSelector(currentState.champ_select);
+    }
   }
 }
 
 function toggleEnemyChampionSelection(championID) {
-  if (enemySelectionSubmitting) {
-    return;
-  }
-
   const id = Number(championID);
   if (!Number.isInteger(id) || id <= 0) {
     return;
@@ -859,30 +832,12 @@ function toggleEnemyChampionSelection(championID) {
   const selectedSet = new Set(selectedEnemyChampionIDs);
   if (selectedSet.has(id)) {
     selectedSet.delete(id);
-  } else if (selectedSet.size < maxEnemyChampionSelections) {
-    selectedSet.add(id);
   } else {
-    return;
+    selectedSet.clear();
+    selectedSet.add(id);
   }
 
   setEnemyChampionSelection([...selectedSet]).catch(error => {
-    setMessage({ fallback: error.message }, true);
-  });
-}
-
-function toggleVisibleEnemyChampionSelection() {
-  if (enemySelectionSubmitting) {
-    return;
-  }
-
-  const champSelect = currentState && currentState.champ_select ? currentState.champ_select : {};
-  const visibleIDs = visibleEnemyChampionIDs(champSelect);
-  if (visibleIDs.length === 0) {
-    return;
-  }
-
-  const nextIDs = allVisibleEnemyChampionsSelected(champSelect) ? [] : visibleIDs;
-  setEnemyChampionSelection(nextIDs).catch(error => {
     setMessage({ fallback: error.message }, true);
   });
 }
@@ -1085,7 +1040,7 @@ function renderForms(state = {}) {
 function renderState(state = {}) {
   const previousChampSelect = currentState && currentState.champ_select ? currentState.champ_select : null;
   currentState = state;
-  if (enemySelectionSubmitting && previousChampSelect) {
+  if ((enemySelectionSubmitting || enemySelectionDesired !== null) && previousChampSelect) {
     currentState.champ_select = {
       ...previousChampSelect,
       selected_enemy_champion_ids: selectedEnemyChampionIDs
@@ -1404,9 +1359,6 @@ ids.enemyChampionList.addEventListener("click", event => {
     return;
   }
   toggleEnemyChampionSelection(button.dataset.championId);
-});
-ids.enemySelectionToggleButton.addEventListener("click", () => {
-  toggleVisibleEnemyChampionSelection();
 });
 ids.coachlessAuthLoginButton.addEventListener("click", () => {
   post("/api/coachless/auth/login", null, "coachless.auth_logging_in").catch(error => {

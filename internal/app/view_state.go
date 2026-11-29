@@ -79,6 +79,8 @@ type (
 		DetectedChampionName string              `json:"DetectedChampionName"`
 		DetectedPosition     string              `json:"DetectedPosition"`
 		DetectedQueueID      int                 `json:"DetectedQueueID"`
+		RecommendationSource string              `json:"RecommendationSource,omitempty"`
+		MatchupChampionID    int                 `json:"MatchupChampionID,omitempty"`
 		ItemSetApplied       bool                `json:"ItemSetApplied"`
 		RunePageApplied      bool                `json:"RunePageApplied"`
 		SpellsApplied        bool                `json:"SpellsApplied"`

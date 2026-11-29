@@ -20,9 +20,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Added persisted `sync` config settings for the local UI.
 - Added local settings UI served from `127.0.0.1`.
 - Added LCU connection status checks for the local UI.
+- Added matchup-aware builds from one visible enemy: runes, summoner spells, and item stages now use Coachless matchup statistics when available.
+- Added watcher triggers for local pick lock and explicit enemy selection changes.
 
 ### Changed
 
+- Enemy selection in the local UI now accepts one champion. Clicking the selected champion clears the choice.
+- Matchup builds require at least 1000 observations per stage and fall back to one general build with a visible `general_fallback` warning when filtered data is unavailable.
+- Manual sync and watcher cycles now share one sync lock, and stale selections stop later LCU writes while preserving writes that already succeeded.
+- `lol-autobuild watch` now syncs when the local pick locks or the UI enemy selection changes. It no longer syncs when the session timer enters `FINALIZATION`, and it does not sync from an initial snapshot that is already locked.
 - `SyncRequest` no longer accepts manual champion or position input. Sync now relies on LCU detection.
 - `ApplyItemSetRequest` now accepts staged `Blocks` and no longer accepts legacy flat `ItemIDs`.
 - `lcu.enabled` now gates champion and position detection plus apply operations.
@@ -31,7 +37,6 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 - Sync item recommendations now come from a single Coachless `GetRecommendedBuilds` call. The applied item set mirrors the site's `Starter` / `Core build` / `Late Game` blocks (grouped labels like `Starter | Early Game`, `Core Build & Boots (In Order)`, `3rd Item`, `Late Game`, with ` (Choose One)` suffixes) instead of stat-derived blocks.
 - Runes and summoner spells now come from the same `GetRecommendedBuilds` response (builds[0], S-tier first). The recommend engine and its `recommendation.*` config keys are gone.
 - `lol-autobuild sync` and `lol-autobuild watch` read `sync.dry_run` when callers omit the flag.
-- `lol-autobuild watch` no longer syncs at startup. It syncs once per champ select when the session timer enters `FINALIZATION`.
 - Free Coachless users now default to the latest non-Premium patch and cannot request the newest Premium patch.
 - The default command now opens the local settings UI.
 - Release archives now use the `lol-autobuild` binary name and include README, license, and sample config.

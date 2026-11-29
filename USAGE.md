@@ -18,12 +18,12 @@ For the short user guide, read [README.md](README.md). Portuguese version: [READ
 | --- | --- | --- |
 | Champion and position detection from LCU | Implemented | Detection runs against `/lol-champ-select/v1/session`. |
 | Position detection queues | Implemented | Supported queue IDs: `400`, `420`, `440`, `3110`. |
-| Enemy matchup selection | Implemented | Local UI only. Selects up to five visible enemies from `theirTeam`. |
+| Enemy matchup selection | Implemented | Local UI only. Selects one visible enemy from `theirTeam`. |
 | Coachless API ingestion | Implemented | Uses API-first flow from `https://api.coachless.gg`. |
 | Item set apply | Implemented | Upserts a managed item set in LCU. |
 | Summoner spells apply | Implemented | Applies two spells and preserves the current Flash slot when possible. |
 | Rune page apply | Implemented | Reuses an existing `AutoBuild` rune page when possible. Otherwise creates one without deleting user pages. |
-| Watch mode (`watch`) | Implemented | Syncs once per champ select when the session timer enters `FINALIZATION`. |
+| Watch mode (`watch`) | Implemented | Syncs when your local pick locks, or when the UI enemy selection changes. |
 | Local settings UI | Implemented | Opens a local browser page served from `127.0.0.1`. |
 | Browser-assisted auth capture | Implemented | Opens Coachless login and stores tokens from the login response. |
 | Manual auth fallback via environment | Implemented | Reads `COACHLESS_ACCESS_TOKEN`, optional refresh and exp fields from process env. |
@@ -65,10 +65,10 @@ lol-autobuild ui --config ./config.example.yaml
 The UI lets you:
 
 - Change what sync updates: items, runes, and summoner spells.
-- Select up to five visible enemy champions for Coachless matchup data.
+- Select one visible enemy champion for Coachless matchup data. Click the selected champion again to clear the choice.
 - Switch between live apply mode and preview mode.
 - Run one sync.
-- Start or stop the watcher.
+- Start or stop the watcher. While it runs, a local pick lock or an explicit enemy selection change triggers a sync.
 - Check the current League Client connection state.
 
 The UI uses live apply mode when a config omits `sync.dry_run`. Set `sync.dry_run: true` for preview mode.
@@ -108,7 +108,7 @@ Flags:
 
 ### `lol-autobuild watch`
 
-Watches LCU champ select events. It runs one synchronization cycle per champ select when `/lol-champ-select/v1/session` reports `data.timer.phase == "FINALIZATION"`.
+Watches LCU champ select events. It runs a synchronization cycle when your local pick locks, or when the local UI changes the selected enemy champion while the watcher is active. It does not sync when the session merely enters `FINALIZATION`, and it does not sync from an initial snapshot that is already locked.
 
 ```bash
 lol-autobuild watch --config ./config.example.yaml --dry-run
@@ -123,7 +123,7 @@ Flags:
 - `--dry-run` (CLI uses `sync.dry_run` when you omit the flag)
 - `--patch string` (empty = latest patch from Coachless)
 
-`watch` waits for champ select finalization before it syncs. It does not run a sync cycle at startup.
+`watch` establishes a baseline when it connects and then waits for your local pick to lock or for an explicit enemy selection change. It does not run a sync cycle at startup. A failed cycle is not retried until a new trigger arrives.
 
 CLI `sync` and `watch` use `sync.dry_run` when you omit `--dry-run`. Pass `--dry-run` to preview or `--dry-run=false` to apply LCU changes from the CLI.
 
@@ -153,24 +153,35 @@ CLI `sync` and `watch` use `sync.dry_run` when you omit `--dry-run`. Pass `--dry
 | `sync.apply_spells` | bool | `true` | Local UI setting for summoner spell apply. |
 | `sync.keep_flash` | bool | `true` | Keep your current Flash slot when applying summoner spells. |
 | `sync.dry_run` | bool | `false` | Local UI mode. Use `true` for preview. |
-| `watch.debounce_millis` | int | `500` | Debounce window after finalization events. |
+| `watch.debounce_millis` | int | `500` | Debounce window after a local lock or enemy selection trigger. |
 | `watch.reconnect_delay_millis` | int | `1000` | Delay before websocket reconnect attempts. |
 
 When `env_file.path` is set, the CLI loads that file before service bootstrap. Relative paths resolve from the config file directory. Existing process environment variables keep precedence over values from the file. Startup fails if the configured file does not exist.
 
 LCU connection discovery tries League process args first (`--app-port`, `--remoting-auth-token`, optional `--app-protocol`), then falls back to `lcu.lockfile_path`.
 
+## Matchup builds
+
+When you select one visible enemy in the local UI, sync sends that champion as `matchupChampionIds` to every enabled Coachless statistics request: runes, summoner spells, and items. The app prepares the whole filtered build before it writes anything.
+
+The filtered build is deterministic but approximate. A candidate needs at least 1000 observed games, and the app ranks candidates by WPA, then occurrence, then ID. Coachless does not document this threshold as a matchup guarantee, so treat the result as a data-driven suggestion, not a legality or win-rate proof for your game.
+
+If a required filtered stage has no reliable candidate, or a Coachless request fails, the app falls back to one general recommendation for all enabled components. The sync report shows `RecommendationSource = general_fallback` and a warning. A filtered build is never presented as an official Coachless matchup build.
+
+Matchup data depends on your Coachless access. Free tokens use the latest non-Premium patch when the patch setting is blank; requesting the newest Premium patch or manual patch additions returns an error.
+
 ## Operational limits
 
 - Sync requires a working LCU connection, even in dry-run mode, because champion and position detection runs first.
 - Sync fails early when champ select is unavailable, champion is not selected, or the queue is not in the supported position-detection list.
 - When apply fails for one subsystem, the service keeps running the others and reports warnings in `SyncResult`.
-- Watch mode ignores startup and early champ select phases.
-- Watch mode only reacts to champ select session `Create` and `Update` events from `/lol-champ-select/v1/session` when `data.timer.phase == "FINALIZATION"`.
-- Watch mode attempts one sync per champ select. A session `Delete` or a new non-finalized `Create` event resets that lock.
-- If the finalization sync fails, watch mode waits for the next champ select before it tries again.
+- Watch mode triggers on your local pick locking, or on an explicit enemy selection change from the UI. It never triggers on the champ select phase alone, and it does not sync from an initial snapshot that is already locked.
+- Watch mode establishes a baseline at connect. A reconnect during a proven session can catch up at most one missed lock.
+- Watch mode attempts one sync per trigger. A failed cycle is not retried until a new trigger arrives.
+- Manual sync and watcher cycles share one sync lock. Manual sync returns "Another sync is already running" while a cycle is active; watcher work waits for the lock and uses the latest valid selection.
 - The local UI and CLI read the `sync` config section. CLI flags override patch, apply, and dry-run fields.
-- Enemy matchup selection is UI session state. It is not saved to config, does not force sync, and is not exposed as a CLI flag.
+- Enemy matchup selection is UI session state. It is not saved to config, does not force sync while the watcher is stopped, and is not exposed as a CLI flag. It is cleared on a new champ select session but kept when an anonymous session later receives its game ID.
+- If champ select changes during a cycle, the app stops later writes and keeps the writes that already succeeded. LCU writes cannot be undone automatically.
 - Free Coachless tokens use the latest non-Premium patch when the patch setting is blank. Requesting the newest Premium patch or manual patch additions returns an error.
 - Rune page apply reuses a deletable `AutoBuild` page or creates one without deleting user pages. If replacing a managed page fails after delete, the app attempts to restore that page and reports the failure context.
 - Browser-assisted auth capture watches the Coachless login response and stores the token pair.

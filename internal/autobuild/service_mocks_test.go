@@ -62,6 +62,19 @@ type coachlessStub struct {
 	buildsReq       *domain.RecommendedBuildsRequest
 	builds          *domain.RecommendedBuilds
 	buildsErr       error
+
+	keystoneCalls   []domain.KeystoneRequest
+	keystoneFn      func(context.Context, string, domain.KeystoneRequest) ([]domain.RuneStat, error)
+	treeCalls       []domain.SecondaryTreePlaycountRequest
+	treeFn          func(context.Context, string, domain.SecondaryTreePlaycountRequest) ([]domain.RuneTreePlaycount, error)
+	runeStatsCalls  []domain.RuneStatsRequest
+	runeStatsFn     func(context.Context, string, domain.RuneStatsRequest) (domain.RuneStatsByRow, error)
+	shardCalls      []domain.ShardStatsRequest
+	shardFn         func(context.Context, string, domain.ShardStatsRequest) (domain.ShardStats, error)
+	spellStatsCalls []domain.SummonerSpellStatsRequest
+	spellStatsFn    func(context.Context, string, domain.SummonerSpellStatsRequest) ([]domain.SummonerSpellStat, error)
+	itemStatsCalls  []domain.ItemStatsRequest
+	itemStatsFn     func(context.Context, string, domain.ItemStatsRequest) ([]domain.ItemStat, error)
 }
 
 func (c *coachlessStub) Refresh(_ context.Context, _ string) (domain.TokenPair, error) {
@@ -93,6 +106,72 @@ func (c *coachlessStub) GetRecommendedBuilds(_ context.Context, _ string, req do
 	}
 
 	return defaultBuilds, nil
+}
+
+func (c *coachlessStub) GetKeystoneData(ctx context.Context, token string, req domain.KeystoneRequest) ([]domain.RuneStat, error) {
+	c.mu.Lock()
+	c.keystoneCalls = append(c.keystoneCalls, req)
+	fn := c.keystoneFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, token, req)
+	}
+	return nil, nil
+}
+
+func (c *coachlessStub) GetSecondaryTreePlaycount(ctx context.Context, token string, req domain.SecondaryTreePlaycountRequest) ([]domain.RuneTreePlaycount, error) {
+	c.mu.Lock()
+	c.treeCalls = append(c.treeCalls, req)
+	fn := c.treeFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, token, req)
+	}
+	return nil, nil
+}
+
+func (c *coachlessStub) GetRuneStatsForKeystoneAndTree(ctx context.Context, token string, req domain.RuneStatsRequest) (domain.RuneStatsByRow, error) {
+	c.mu.Lock()
+	c.runeStatsCalls = append(c.runeStatsCalls, req)
+	fn := c.runeStatsFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, token, req)
+	}
+	return domain.RuneStatsByRow{}, nil
+}
+
+func (c *coachlessStub) GetShardStatsForKeystoneAndTree(ctx context.Context, token string, req domain.ShardStatsRequest) (domain.ShardStats, error) {
+	c.mu.Lock()
+	c.shardCalls = append(c.shardCalls, req)
+	fn := c.shardFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, token, req)
+	}
+	return domain.ShardStats{}, nil
+}
+
+func (c *coachlessStub) GetSummonerSpellStats(ctx context.Context, token string, req domain.SummonerSpellStatsRequest) ([]domain.SummonerSpellStat, error) {
+	c.mu.Lock()
+	c.spellStatsCalls = append(c.spellStatsCalls, req)
+	fn := c.spellStatsFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, token, req)
+	}
+	return nil, nil
+}
+
+func (c *coachlessStub) GetItemStats(ctx context.Context, token string, req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
+	c.mu.Lock()
+	c.itemStatsCalls = append(c.itemStatsCalls, req)
+	fn := c.itemStatsFn
+	c.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, token, req)
+	}
+	return nil, nil
 }
 
 type lcuStub struct {

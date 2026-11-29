@@ -76,6 +76,66 @@ func (c *Client) GetRecommendedBuilds(ctx context.Context, accessToken string, r
 	return recommendedBuildsFromAPI(out), nil
 }
 
+func (c *Client) GetKeystoneData(ctx context.Context, accessToken string, req domain.KeystoneRequest) ([]domain.RuneStat, error) {
+	var out []apiRuneStat
+
+	if err := c.doJSON(ctx, http.MethodPost, runeKeystoneDataPath, accessToken, apiKeystoneRequestFromDomain(req), &out); err != nil {
+		return nil, err
+	}
+
+	return runeStatsFromAPI(out), nil
+}
+
+func (c *Client) GetSecondaryTreePlaycount(ctx context.Context, accessToken string, req domain.SecondaryTreePlaycountRequest) ([]domain.RuneTreePlaycount, error) {
+	var out []apiRuneTreePlaycount
+
+	if err := c.doJSON(ctx, http.MethodPost, runeSecondaryTreePlaycountPath, accessToken, apiSecondaryTreePlaycountRequestFromDomain(req), &out); err != nil {
+		return nil, err
+	}
+
+	return runeTreePlaycountsFromAPI(out), nil
+}
+
+func (c *Client) GetRuneStatsForKeystoneAndTree(ctx context.Context, accessToken string, req domain.RuneStatsRequest) (domain.RuneStatsByRow, error) {
+	var out apiRuneStatsByRow
+
+	if err := c.doJSON(ctx, http.MethodPost, runeStatsForKeystoneAndTreePath, accessToken, apiRuneStatsRequestFromDomain(req), &out); err != nil {
+		return domain.RuneStatsByRow{}, err
+	}
+
+	return runeStatsByRowFromAPI(out), nil
+}
+
+func (c *Client) GetShardStatsForKeystoneAndTree(ctx context.Context, accessToken string, req domain.ShardStatsRequest) (domain.ShardStats, error) {
+	var out apiShardStats
+
+	if err := c.doJSON(ctx, http.MethodPost, runeShardsForKeystoneAndTreePath, accessToken, apiShardStatsRequestFromDomain(req), &out); err != nil {
+		return domain.ShardStats{}, err
+	}
+
+	return shardStatsFromAPI(out), nil
+}
+
+func (c *Client) GetSummonerSpellStats(ctx context.Context, accessToken string, req domain.SummonerSpellStatsRequest) ([]domain.SummonerSpellStat, error) {
+	var out []apiSummonerSpellStat
+
+	if err := c.doJSON(ctx, http.MethodPost, championWinprobSummonerSpellStatsPath, accessToken, apiSummonerSpellStatsRequestFromDomain(req), &out); err != nil {
+		return nil, err
+	}
+
+	return summonerSpellStatsFromAPI(out), nil
+}
+
+func (c *Client) GetItemStats(ctx context.Context, accessToken string, req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
+	var out []apiItemStat
+
+	if err := c.doJSON(ctx, http.MethodPost, championWinprobItemStatsPath, accessToken, apiItemStatsRequestFromDomain(req), &out); err != nil {
+		return nil, err
+	}
+
+	return itemStatsFromAPI(out), nil
+}
+
 func (c *Client) doJSON(ctx context.Context, method, path, accessToken string, reqBody any, out any) error {
 	operation := func() error {
 		req := c.http.R().

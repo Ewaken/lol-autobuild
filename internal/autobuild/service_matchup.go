@@ -121,7 +121,8 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 		if !domain.IsStyle(tree.Tree) || tree.Tree == primaryStyle {
 			continue
 		}
-		if math.IsNaN(tree.Occurrence) || math.IsInf(tree.Occurrence, 0) || tree.Occurrence < matchupMinOccurrence {
+		// Coachless reports secondary tree occurrence as a percentage, not a match count.
+		if math.IsNaN(tree.Occurrence) || math.IsInf(tree.Occurrence, 0) || tree.Occurrence <= 0 {
 			continue
 		}
 		secondaryTrees = append(secondaryTrees, tree)

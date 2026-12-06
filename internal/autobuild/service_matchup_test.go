@@ -162,6 +162,30 @@ func TestMatchupRunePage(t *testing.T) {
 	}
 }
 
+func TestMatchupRunePageAcceptsSecondaryTreePercentages(t *testing.T) {
+	t.Parallel()
+
+	stub := &coachlessStub{}
+	setValidRuneStubs(stub)
+	stub.treeFn = func(context.Context, string, domain.SecondaryTreePlaycountRequest) ([]domain.RuneTreePlaycount, error) {
+		return []domain.RuneTreePlaycount{
+			{Tree: domain.RuneStylePrecision, Occurrence: 2.3},
+			{Tree: domain.RuneStyleDomination, Occurrence: 95},
+			{Tree: domain.RuneStyleSorcery, Occurrence: 1.9},
+			{Tree: domain.RuneStyleInspiration, Occurrence: 0.9},
+		}, nil
+	}
+	service := newMatchupService(stub)
+
+	page, err := service.matchupRunePage(context.Background(), "t", domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3})
+	if err != nil {
+		t.Fatalf("matchupRunePage() error = %v", err)
+	}
+	if page.SubStyleID != domain.RuneStyleDomination {
+		t.Fatalf("sub style = %d, want %d", page.SubStyleID, domain.RuneStyleDomination)
+	}
+}
+
 func TestMatchupRunePageRejectsIncompleteStatistics(t *testing.T) {
 	t.Parallel()
 

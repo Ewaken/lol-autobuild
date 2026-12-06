@@ -16,6 +16,8 @@ const (
 
 const MatchupFallbackWarning = "matchup recommendation unavailable; falling back to general build"
 
+const MatchupLowSampleWarning = "matchup build includes low-sample Coachless data"
+
 var ErrSelectionChanged = errors.New("champ select changed during sync")
 
 type Service interface {

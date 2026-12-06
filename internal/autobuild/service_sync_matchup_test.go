@@ -224,14 +224,6 @@ func TestSyncMatchupFallback(t *testing.T) {
 			},
 		},
 		{
-			name: "low sample",
-			mutate: func(stub *coachlessStub) {
-				stub.keystoneFn = func(context.Context, string, domain.KeystoneRequest) ([]domain.RuneStat, error) {
-					return []domain.RuneStat{{Rune: domain.RuneKeystoneConqueror, WPAOverall: 0.9, Occurrence: 999}}, nil
-				}
-			},
-		},
-		{
 			name: "fallback general error",
 			mutate: func(stub *coachlessStub) {
 				stub.keystoneFn = func(context.Context, string, domain.KeystoneRequest) ([]domain.RuneStat, error) {
@@ -287,6 +279,38 @@ func TestSyncMatchupFallback(t *testing.T) {
 				t.Fatalf("general builds request = %+v, want no matchup champions", coachless.buildsReq)
 			}
 		})
+	}
+}
+
+func TestSyncMatchupLowSampleUsesMatchupData(t *testing.T) {
+	t.Parallel()
+
+	coachless := &coachlessStub{}
+	setValidMatchupStubs(coachless)
+	coachless.keystoneFn = func(context.Context, string, domain.KeystoneRequest) ([]domain.RuneStat, error) {
+		return []domain.RuneStat{{Rune: domain.RuneKeystoneConqueror, WPAOverall: 0.9, Occurrence: 999}}, nil
+	}
+	lcu := &lcuStub{detectedSelection: matchupSelection()}
+	svc, err := newTestService(coachless, lcu)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	got, err := svc.Sync(context.Background(), SyncRequest{
+		MatchupChampionIDs: []int{51},
+		ApplyRunes:         true,
+	})
+	if err != nil {
+		t.Fatalf("Sync() error = %v", err)
+	}
+	if got.RecommendationSource != RecommendationSourceMatchup {
+		t.Fatalf("recommendation source = %q, want matchup", got.RecommendationSource)
+	}
+	if !got.RunePageApplied {
+		t.Fatal("expected the matchup rune page to be applied")
+	}
+	if !slices.Contains(got.Warnings, MatchupLowSampleWarning) {
+		t.Fatalf("warnings = %v, want low-sample warning", got.Warnings)
 	}
 }
 

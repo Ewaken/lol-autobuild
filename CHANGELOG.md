@@ -26,7 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 ### Changed
 
 - Enemy selection in the local UI now accepts one champion. Clicking the selected champion clears the choice.
-- Matchup builds require at least 1000 observations per count-based stage and fall back to one general build with a visible `general_fallback` warning when filtered data is unavailable. Secondary rune trees use Coachless percentages and are selected by highest occurrence.
+- Matchup builds prefer at least 1000 observations per count-based stage, use low-sample rows with a visible warning when no candidate reaches that floor, and fall back to one general build only when filtered data is entirely unavailable. Secondary rune trees use Coachless percentages and are selected by highest occurrence.
 - Manual sync and watcher cycles now share one sync lock, and stale selections stop later LCU writes while preserving writes that already succeeded.
 - `lol-autobuild watch` now syncs when the local pick locks or the UI enemy selection changes. It no longer syncs when the session timer enters `FINALIZATION`, and it does not sync from an initial snapshot that is already locked.
 - `SyncRequest` no longer accepts manual champion or position input. Sync now relies on LCU detection.

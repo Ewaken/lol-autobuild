@@ -55,6 +55,16 @@ func TestMatchupCandidateRanking(t *testing.T) {
 			want: []int{3, 7},
 		},
 		{
+			name: "falls back to low occurrence when none meets the floor",
+			candidates: []matchupCandidate{
+				{ID: 11, WPAOverall: 0.8, Occurrence: 999},
+				{ID: 22, WPAOverall: 0.4, Occurrence: 100},
+				{ID: 33, WPAOverall: math.NaN(), Occurrence: 500},
+				{ID: 44, WPAOverall: 0.9, Occurrence: 0},
+			},
+			want: []int{11, 22},
+		},
+		{
 			name:       "empty input",
 			candidates: nil,
 			want:       nil,
@@ -127,7 +137,7 @@ func TestMatchupRunePage(t *testing.T) {
 	service := newMatchupService(stub)
 	filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
 
-	page, err := service.matchupRunePage(context.Background(), "t", filters)
+	page, err := service.matchupRunePage(context.Background(), "t", filters, nil)
 	if err != nil {
 		t.Fatalf("matchupRunePage() error = %v", err)
 	}
@@ -177,7 +187,7 @@ func TestMatchupRunePageAcceptsSecondaryTreePercentages(t *testing.T) {
 	}
 	service := newMatchupService(stub)
 
-	page, err := service.matchupRunePage(context.Background(), "t", domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3})
+	page, err := service.matchupRunePage(context.Background(), "t", domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}, nil)
 	if err != nil {
 		t.Fatalf("matchupRunePage() error = %v", err)
 	}
@@ -254,7 +264,7 @@ func TestMatchupRunePageRejectsIncompleteStatistics(t *testing.T) {
 			service := newMatchupService(stub)
 			filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
 
-			if _, err := service.matchupRunePage(context.Background(), "t", filters); err == nil {
+			if _, err := service.matchupRunePage(context.Background(), "t", filters, nil); err == nil {
 				t.Fatal("expected matchupRunePage() error")
 			}
 		})
@@ -288,7 +298,7 @@ func TestMatchupSpellsUsePairedStatistics(t *testing.T) {
 	service := newMatchupService(stub)
 	filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
 
-	spellIDs, err := service.matchupSpellIDs(context.Background(), "t", filters, domain.DetectedSelection{}, false)
+	spellIDs, err := service.matchupSpellIDs(context.Background(), "t", filters, domain.DetectedSelection{}, false, nil)
 	if err != nil {
 		t.Fatalf("matchupSpellIDs() error = %v", err)
 	}
@@ -304,7 +314,7 @@ func TestMatchupSpellsUsePairedStatistics(t *testing.T) {
 	}
 
 	stub.spellStatsCalls = nil
-	spellIDs, err = service.matchupSpellIDs(context.Background(), "t", filters, domain.DetectedSelection{CurrentSpell1ID: 4, CurrentSpell2ID: 14}, true)
+	spellIDs, err = service.matchupSpellIDs(context.Background(), "t", filters, domain.DetectedSelection{CurrentSpell1ID: 4, CurrentSpell2ID: 14}, true, nil)
 	if err != nil {
 		t.Fatalf("matchupSpellIDs() keep flash error = %v", err)
 	}
@@ -319,7 +329,7 @@ func TestMatchupSpellsUsePairedStatistics(t *testing.T) {
 	}
 
 	stub.spellStatsCalls = nil
-	spellIDs, err = service.matchupSpellIDs(context.Background(), "t", filters, domain.DetectedSelection{CurrentSpell1ID: 14, CurrentSpell2ID: 4}, true)
+	spellIDs, err = service.matchupSpellIDs(context.Background(), "t", filters, domain.DetectedSelection{CurrentSpell1ID: 14, CurrentSpell2ID: 4}, true, nil)
 	if err != nil {
 		t.Fatalf("matchupSpellIDs() flash second error = %v", err)
 	}
@@ -327,10 +337,10 @@ func TestMatchupSpellsUsePairedStatistics(t *testing.T) {
 		t.Fatalf("flash-second spell ids = %v, want [14 4]", spellIDs)
 	}
 
-	if _, err := service.matchupSpellIDs(context.Background(), "t", filters, domain.DetectedSelection{CurrentSpell1ID: 0, CurrentSpell2ID: 14}, true); err == nil {
+	if _, err := service.matchupSpellIDs(context.Background(), "t", filters, domain.DetectedSelection{CurrentSpell1ID: 0, CurrentSpell2ID: 14}, true, nil); err == nil {
 		t.Fatal("expected keep flash error for incomplete current spells")
 	}
-	if _, err := service.matchupSpellIDs(context.Background(), "t", filters, domain.DetectedSelection{CurrentSpell1ID: 4, CurrentSpell2ID: 4}, true); err == nil {
+	if _, err := service.matchupSpellIDs(context.Background(), "t", filters, domain.DetectedSelection{CurrentSpell1ID: 4, CurrentSpell2ID: 4}, true, nil); err == nil {
 		t.Fatal("expected keep flash error for duplicate current spells")
 	}
 }
@@ -378,7 +388,7 @@ func TestMatchupItemStages(t *testing.T) {
 
 		service := newMatchupService(stub)
 		filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
-		blocks, warnings, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC)
+		blocks, warnings, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC, nil)
 		if err != nil {
 			t.Fatalf("matchupItemBlocks() error = %v", err)
 		}
@@ -458,7 +468,7 @@ func TestMatchupItemStages(t *testing.T) {
 
 		service := newMatchupService(stub)
 		filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 4}
-		blocks, _, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.Support)
+		blocks, _, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.Support, nil)
 		if err != nil {
 			t.Fatalf("matchupItemBlocks() error = %v", err)
 		}
@@ -480,7 +490,7 @@ func TestMatchupItemStages(t *testing.T) {
 			case req.ItemType == 6:
 				return []domain.ItemStat{{ItemID: 1055, WPAOverall: 0.5, Occurrence: 3000}}, nil
 			case req.ItemType == 2:
-				return []domain.ItemStat{{ItemID: 3006, WPAOverall: 0.5, Occurrence: 999}}, nil
+				return nil, nil
 			default:
 				id := 1000 + req.ItemType
 				if len(req.ItemSlots) > 0 {
@@ -492,7 +502,7 @@ func TestMatchupItemStages(t *testing.T) {
 
 		service := newMatchupService(stub)
 		filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
-		blocks, warnings, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC)
+		blocks, warnings, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC, nil)
 		if err != nil {
 			t.Fatalf("matchupItemBlocks() error = %v", err)
 		}
@@ -517,7 +527,7 @@ func TestMatchupItemStages(t *testing.T) {
 
 		service := newMatchupService(stub)
 		filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
-		if _, _, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC); err == nil {
+		if _, _, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC, nil); err == nil {
 			t.Fatal("expected empty mandatory stage error")
 		}
 	})
@@ -535,10 +545,33 @@ func TestMatchupItemStages(t *testing.T) {
 
 		service := newMatchupService(stub)
 		filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
-		if _, _, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC); err == nil {
+		if _, _, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC, nil); err == nil {
 			t.Fatal("expected optional stage error")
 		}
 	})
+}
+
+func TestMatchupItemLowSampleSignal(t *testing.T) {
+	t.Parallel()
+
+	stub := &coachlessStub{}
+	stub.itemStatsFn = func(_ context.Context, _ string, req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
+		id := 1000 + req.ItemType
+		if len(req.ItemSlots) > 0 {
+			id = 2000 + req.ItemSlots[0]
+		}
+		return []domain.ItemStat{{ItemID: id, WPAOverall: 0.5, Occurrence: 999}}, nil
+	}
+
+	service := newMatchupService(stub)
+	filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
+	var lowSample bool
+	if _, _, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC, &lowSample); err != nil {
+		t.Fatalf("matchupItemBlocks() error = %v", err)
+	}
+	if !lowSample {
+		t.Fatal("expected low-sample signal")
+	}
 }
 
 func TestRecommendMatchupUsesOnlyEnabledComponents(t *testing.T) {

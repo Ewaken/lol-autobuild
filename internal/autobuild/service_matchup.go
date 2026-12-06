@@ -11,8 +11,9 @@ import (
 	"github.com/controlado/lol-autobuild/internal/autobuild/domain"
 )
 
-// matchupMinOccurrence keeps infrequent Coachless samples out of matchup builds.
-// The value is a technical floor, not a Coachless-validated threshold.
+// matchupMinOccurrence prefers frequent Coachless samples; rankMatchupCandidates
+// falls back to low-sample rows when none reaches it. It is a technical floor,
+// not a Coachless-validated threshold.
 const matchupMinOccurrence = 1000
 
 const flashSummonerSpellID = 4
@@ -24,15 +25,24 @@ type matchupCandidate struct {
 }
 
 func rankMatchupCandidates(candidates []matchupCandidate) []matchupCandidate {
-	ranked := make([]matchupCandidate, 0, len(candidates))
+	reliable := make([]matchupCandidate, 0, len(candidates))
+	valid := make([]matchupCandidate, 0, len(candidates))
 	for _, candidate := range candidates {
-		if candidate.ID <= 0 || candidate.Occurrence < matchupMinOccurrence {
+		if candidate.ID <= 0 || candidate.Occurrence <= 0 {
 			continue
 		}
 		if math.IsNaN(candidate.WPAOverall) || math.IsInf(candidate.WPAOverall, 0) {
 			continue
 		}
-		ranked = append(ranked, candidate)
+		valid = append(valid, candidate)
+		if candidate.Occurrence >= matchupMinOccurrence {
+			reliable = append(reliable, candidate)
+		}
+	}
+	// Coachless prefers >= matchupMinOccurrence but falls back to low-sample rows.
+	ranked := reliable
+	if len(ranked) == 0 {
+		ranked = valid
 	}
 
 	slices.SortFunc(ranked, func(a, b matchupCandidate) int {
@@ -71,14 +81,20 @@ func itemCandidates(stats []domain.ItemStat) []matchupCandidate {
 	return candidates
 }
 
-func bestItemID(stats []domain.ItemStat, used map[int]struct{}) (int, bool) {
+func bestItemID(stats []domain.ItemStat, used map[int]struct{}) (int, bool, bool) {
 	for _, candidate := range rankMatchupCandidates(itemCandidates(stats)) {
 		if _, taken := used[candidate.ID]; taken {
 			continue
 		}
-		return candidate.ID, true
+		return candidate.ID, true, candidate.Occurrence < matchupMinOccurrence
 	}
-	return 0, false
+	return 0, false, false
+}
+
+func noteLowSample(lowSample *bool, isLow bool) {
+	if lowSample != nil && isLow {
+		*lowSample = true
+	}
 }
 
 func firstID(candidates []matchupCandidate) (int, bool) {
@@ -88,7 +104,7 @@ func firstID(candidates []matchupCandidate) (int, bool) {
 	return candidates[0].ID, true
 }
 
-func (s *syncService) matchupRunePage(ctx context.Context, token string, filters domain.CommonFilters) (domain.RunePage, error) {
+func (s *syncService) matchupRunePage(ctx context.Context, token string, filters domain.CommonFilters, lowSample *bool) (domain.RunePage, error) {
 	keystones, err := s.deps.Coachless.GetKeystoneData(ctx, token, domain.KeystoneRequest{CommonFilters: filters})
 	if err != nil {
 		return domain.RunePage{}, fmt.Errorf("matchup keystone stats: %w", err)
@@ -106,6 +122,7 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 	if !foundKeystone {
 		return domain.RunePage{}, errors.New("matchup keystone stats: no reliable keystone available")
 	}
+	noteLowSample(lowSample, keystone.Occurrence < matchupMinOccurrence)
 	primaryStyle, _ := domain.RuneStyleForKeystone(keystone.ID)
 
 	trees, err := s.deps.Coachless.GetSecondaryTreePlaycount(ctx, token, domain.SecondaryTreePlaycountRequest{
@@ -166,10 +183,12 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 
 	perkIDs := []int{keystone.ID}
 	for rowIndex, row := range [][]domain.RuneStat{primaryRows.RowOnes, primaryRows.RowTwos, primaryRows.RowThrees} {
-		id, ok := firstID(rankMatchupCandidates(runeCandidates(row)))
+		ranked := rankMatchupCandidates(runeCandidates(row))
+		id, ok := firstID(ranked)
 		if !ok {
 			return domain.RunePage{}, fmt.Errorf("matchup primary rune stats: row %d has no reliable rune", rowIndex+1)
 		}
+		noteLowSample(lowSample, ranked[0].Occurrence < matchupMinOccurrence)
 		perkIDs = append(perkIDs, id)
 	}
 
@@ -183,6 +202,7 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 		if len(ranked) == 0 {
 			continue
 		}
+		noteLowSample(lowSample, ranked[0].Occurrence < matchupMinOccurrence)
 		picks = append(picks, secondaryPick{row: rowIndex, candidate: ranked[0]})
 	}
 	if len(picks) < 2 {
@@ -212,10 +232,12 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 	}
 
 	for _, row := range [][]domain.RuneStat{shards.Offense, shards.Flex, shards.Defense} {
-		id, ok := firstID(rankMatchupCandidates(runeCandidates(row)))
+		ranked := rankMatchupCandidates(runeCandidates(row))
+		id, ok := firstID(ranked)
 		if !ok {
 			return domain.RunePage{}, errors.New("matchup shard stats: a shard category has no reliable shard")
 		}
+		noteLowSample(lowSample, ranked[0].Occurrence < matchupMinOccurrence)
 		perkIDs = append(perkIDs, id)
 	}
 
@@ -226,7 +248,7 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 	}, nil
 }
 
-func (s *syncService) bestSpellID(ctx context.Context, token string, filters domain.CommonFilters, pairedSpell *int, excluded int) (int, error) {
+func (s *syncService) bestSpellID(ctx context.Context, token string, filters domain.CommonFilters, pairedSpell *int, excluded int, lowSample *bool) (int, error) {
 	stats, err := s.deps.Coachless.GetSummonerSpellStats(ctx, token, domain.SummonerSpellStatsRequest{
 		CommonFilters: filters,
 		PairedSpell:   pairedSpell,
@@ -238,12 +260,13 @@ func (s *syncService) bestSpellID(ctx context.Context, token string, filters dom
 		if candidate.ID == excluded {
 			continue
 		}
+		noteLowSample(lowSample, candidate.Occurrence < matchupMinOccurrence)
 		return candidate.ID, nil
 	}
 	return 0, errors.New("matchup summoner spell stats: no reliable summoner spell available")
 }
 
-func (s *syncService) matchupSpellIDs(ctx context.Context, token string, filters domain.CommonFilters, selection domain.DetectedSelection, keepFlash bool) ([]int, error) {
+func (s *syncService) matchupSpellIDs(ctx context.Context, token string, filters domain.CommonFilters, selection domain.DetectedSelection, keepFlash bool, lowSample *bool) ([]int, error) {
 	if keepFlash {
 		spell1ID, spell2ID := selection.CurrentSpell1ID, selection.CurrentSpell2ID
 		if spell1ID <= 0 || spell2ID <= 0 || spell1ID == spell2ID {
@@ -251,7 +274,7 @@ func (s *syncService) matchupSpellIDs(ctx context.Context, token string, filters
 		}
 		if spell1ID == flashSummonerSpellID || spell2ID == flashSummonerSpellID {
 			paired := flashSummonerSpellID
-			partnerID, err := s.bestSpellID(ctx, token, filters, &paired, flashSummonerSpellID)
+			partnerID, err := s.bestSpellID(ctx, token, filters, &paired, flashSummonerSpellID, lowSample)
 			if err != nil {
 				return nil, err
 			}
@@ -262,18 +285,18 @@ func (s *syncService) matchupSpellIDs(ctx context.Context, token string, filters
 		}
 	}
 
-	firstSpellID, err := s.bestSpellID(ctx, token, filters, nil, 0)
+	firstSpellID, err := s.bestSpellID(ctx, token, filters, nil, 0, lowSample)
 	if err != nil {
 		return nil, err
 	}
-	partnerID, err := s.bestSpellID(ctx, token, filters, &firstSpellID, firstSpellID)
+	partnerID, err := s.bestSpellID(ctx, token, filters, &firstSpellID, firstSpellID, lowSample)
 	if err != nil {
 		return nil, err
 	}
 	return []int{firstSpellID, partnerID}, nil
 }
 
-func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filters domain.CommonFilters, position domain.Position) ([]domain.ApplyItemSetBlock, []string, error) {
+func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filters domain.CommonFilters, position domain.Position, lowSample *bool) ([]domain.ApplyItemSetBlock, []string, error) {
 	load := func(req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
 		req.CommonFilters = filters
 		stats, err := s.deps.Coachless.GetItemStats(ctx, token, req)
@@ -288,10 +311,11 @@ func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filte
 	if err != nil {
 		return nil, nil, err
 	}
-	starterID, ok := bestItemID(starterStats, used)
+	starterID, ok, low := bestItemID(starterStats, used)
 	if !ok {
 		return nil, nil, errors.New("matchup item stats: no reliable starter item available")
 	}
+	noteLowSample(lowSample, low)
 	used[starterID] = struct{}{}
 
 	firstType := 1
@@ -306,10 +330,11 @@ func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filte
 	if err != nil {
 		return nil, nil, err
 	}
-	firstLegendaryID, ok := bestItemID(firstStats, used)
+	firstLegendaryID, ok, low := bestItemID(firstStats, used)
 	if !ok {
 		return nil, nil, errors.New("matchup item stats: no reliable first core item available")
 	}
+	noteLowSample(lowSample, low)
 	used[firstLegendaryID] = struct{}{}
 
 	secondStats, err := load(domain.ItemStatsRequest{
@@ -320,10 +345,11 @@ func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filte
 	if err != nil {
 		return nil, nil, err
 	}
-	secondLegendaryID, ok := bestItemID(secondStats, used)
+	secondLegendaryID, ok, low := bestItemID(secondStats, used)
 	if !ok {
 		return nil, nil, errors.New("matchup item stats: no reliable second core item available")
 	}
+	noteLowSample(lowSample, low)
 	used[secondLegendaryID] = struct{}{}
 
 	var warnings []string
@@ -331,8 +357,9 @@ func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filte
 	if err != nil {
 		return nil, nil, err
 	}
-	bootsID, hasBoots := bestItemID(bootsStats, used)
+	bootsID, hasBoots, low := bestItemID(bootsStats, used)
 	if hasBoots {
+		noteLowSample(lowSample, low)
 		used[bootsID] = struct{}{}
 	} else {
 		warnings = append(warnings, "matchup item stats: no reliable boots item was available")
@@ -347,10 +374,11 @@ func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filte
 	if err != nil {
 		return nil, nil, err
 	}
-	thirdID, ok := bestItemID(thirdStats, used)
+	thirdID, ok, low := bestItemID(thirdStats, used)
 	if !ok {
 		return nil, nil, errors.New("matchup item stats: no reliable third item available")
 	}
+	noteLowSample(lowSample, low)
 	used[thirdID] = struct{}{}
 
 	lateStats, err := load(domain.ItemStatsRequest{
@@ -367,6 +395,7 @@ func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filte
 		if _, taken := used[candidate.ID]; taken {
 			continue
 		}
+		noteLowSample(lowSample, candidate.Occurrence < matchupMinOccurrence)
 		used[candidate.ID] = struct{}{}
 		lateIDs = append(lateIDs, candidate.ID)
 		if len(lateIDs) == 3 {
@@ -405,27 +434,31 @@ func (s *syncService) recommendMatchup(ctx context.Context, token string, filter
 	}
 
 	var recommendation matchupRecommendation
+	var lowSample bool
 	if req.ApplyRunes {
-		page, err := s.matchupRunePage(ctx, token, filters)
+		page, err := s.matchupRunePage(ctx, token, filters, &lowSample)
 		if err != nil {
 			return matchupRecommendation{}, err
 		}
 		recommendation.runePage = page
 	}
 	if req.ApplySpells {
-		spellIDs, err := s.matchupSpellIDs(ctx, token, filters, selection, req.KeepFlash)
+		spellIDs, err := s.matchupSpellIDs(ctx, token, filters, selection, req.KeepFlash, &lowSample)
 		if err != nil {
 			return matchupRecommendation{}, err
 		}
 		recommendation.spellIDs = spellIDs
 	}
 	if req.ApplyItems {
-		blocks, warnings, err := s.matchupItemBlocks(ctx, token, filters, selection.Position)
+		blocks, warnings, err := s.matchupItemBlocks(ctx, token, filters, selection.Position, &lowSample)
 		if err != nil {
 			return matchupRecommendation{}, err
 		}
 		recommendation.itemBlocks = blocks
 		recommendation.warnings = warnings
+	}
+	if lowSample {
+		recommendation.warnings = append(recommendation.warnings, MatchupLowSampleWarning)
 	}
 	return recommendation, nil
 }

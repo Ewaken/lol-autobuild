@@ -14,7 +14,7 @@ type localPlayerSelectionValidation struct {
 func (c *Client) validatedLocalPlayerSelection(ctx context.Context, info connectionInfo, championID int) localPlayerSelectionValidation {
 	session, err := c.fetchChampSelectSession(ctx, info)
 	if err != nil {
-		return localPlayerSelectionValidation{baseErr: ErrChampSelectUnavailable, err: err}
+		return localPlayerSelectionValidation{baseErr: champSelectFetchBase(err), err: err}
 	}
 
 	member, err := localPlayerFromSession(session)

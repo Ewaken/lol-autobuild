@@ -28,7 +28,7 @@ func (c *Client) DetectSelection(ctx context.Context) (detectedSelection domain.
 		candidateHandler = func(info connectionInfo, candidateLabel string) (shouldTerminate bool) {
 			session, err := c.fetchChampSelectSession(ctx, info)
 			if err != nil {
-				attempt.observe(candidateLabel, nil, err)
+				attempt.observe(candidateLabel, champSelectFetchBase(err), err)
 				return false
 			}
 
@@ -56,6 +56,7 @@ func (c *Client) DetectSelection(ctx context.Context) (detectedSelection domain.
 		domain.ErrPositionNotAssigned,
 		domain.ErrPositionUnknown,
 		ErrPositionDetectionUnsupportedQueue,
+		ErrLCURequestFailed,
 	)
 }
 
@@ -69,7 +70,7 @@ func (c *Client) DetectEnemyChampions(ctx context.Context) (champSelectState dom
 		candidateHandler = func(info connectionInfo, candidateLabel string) (shouldTerminate bool) {
 			session, err := c.fetchChampSelectSession(ctx, info)
 			if err != nil {
-				attempt.observe(candidateLabel, nil, err)
+				attempt.observe(candidateLabel, champSelectFetchBase(err), err)
 				return false
 			}
 
@@ -84,7 +85,7 @@ func (c *Client) DetectEnemyChampions(ctx context.Context) (champSelectState dom
 		return champSelectState, nil
 	}
 
-	return domain.ChampSelectState{}, attempt.finish(ErrChampSelectUnavailable)
+	return domain.ChampSelectState{}, attempt.finish(ErrChampSelectUnavailable, ErrLCURequestFailed)
 }
 
 func (c *Client) ChampSelectSnapshot(ctx context.Context) (domain.ChampSelectState, domain.SnapshotState, error) {
@@ -100,7 +101,7 @@ func (c *Client) ChampSelectSnapshot(ctx context.Context) (domain.ChampSelectSta
 			raw, presence, err := c.fetchChampSelectSnapshot(ctx, info)
 			snapshot = presence
 			if err != nil {
-				attempt.observe(candidateLabel, nil, err)
+				attempt.observe(candidateLabel, champSelectFetchBase(err), err)
 				return false
 			}
 			if presence == domain.SnapshotAbsent {
@@ -125,7 +126,7 @@ func (c *Client) ChampSelectSnapshot(ctx context.Context) (domain.ChampSelectSta
 		return state, snapshot, nil
 	}
 
-	return domain.ChampSelectState{}, domain.SnapshotUnknown, attempt.finish(ErrChampSelectUnavailable)
+	return domain.ChampSelectState{}, domain.SnapshotUnknown, attempt.finish(ErrChampSelectUnavailable, ErrLCURequestFailed)
 }
 
 func classifyDetectSelectionError(err error) error {

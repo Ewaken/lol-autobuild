@@ -506,6 +506,34 @@ func TestDetectSelectionReturnsUnavailableWhenNotInChampSelect(t *testing.T) {
 	if !errors.Is(err, ErrChampSelectUnavailable) {
 		t.Fatalf("expected ErrChampSelectUnavailable, got %v", err)
 	}
+	if errors.Is(err, ErrLCURequestFailed) {
+		t.Fatalf("expected unavailable not to match ErrLCURequestFailed: %v", err)
+	}
+}
+
+func TestDetectSelectionReturnsRequestFailedOnLCUError(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	lockfilePath := filepath.Join(t.TempDir(), "lockfile")
+	writeLockfile(t, lockfilePath, mustServerPort(t, server.URL))
+
+	client := NewClient(true, lockfilePath)
+	client.discoverProcessConnections = func(context.Context) []connectionCandidate { return nil }
+	_, err := client.DetectSelection(context.Background())
+	if !errors.Is(err, ErrLCURequestFailed) {
+		t.Fatalf("expected ErrLCURequestFailed, got %v", err)
+	}
+	if errors.Is(err, ErrChampSelectUnavailable) {
+		t.Fatalf("expected request failure not to match ErrChampSelectUnavailable: %v", err)
+	}
+	if !strings.Contains(err.Error(), "500") {
+		t.Fatalf("expected underlying status in error, got %v", err)
+	}
 }
 
 func TestDetectSelectionReturnsLockfileNotFound(t *testing.T) {

@@ -218,6 +218,8 @@ func appMessageFromErr(err error) app.UserMessage {
 		return app.UserMessage{Code: app.MessageCodeLCULockfileNotFound, Text: "League Client is not open."}
 	case errors.Is(err, lcu.ErrLCUNotReachable):
 		return app.UserMessage{Code: app.MessageCodeLCUNotReachable, Text: "League Client is not reachable."}
+	case errors.Is(err, lcu.ErrLCURequestFailed):
+		return app.UserMessage{Code: app.MessageCodeLCURequestFailed, Text: "League Client request failed."}
 	case errors.Is(err, lcu.ErrChampSelectUnavailable):
 		return app.UserMessage{Code: app.MessageCodeLCUChampSelectUnavailable, Text: "Champ select is not ready."}
 	case errors.Is(err, lcu.ErrChampionNotSelected):

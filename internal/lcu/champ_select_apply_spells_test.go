@@ -365,6 +365,31 @@ func TestApplySummonerSpellsNotFoundMapsToChampSelectUnavailable(t *testing.T) {
 	}
 }
 
+func TestApplySummonerSpellsReturnsRequestFailedOnLCUError(t *testing.T) {
+	t.Parallel()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	lockfilePath := filepath.Join(t.TempDir(), "lockfile")
+	writeLockfile(t, lockfilePath, mustServerPort(t, server.URL))
+
+	client := NewClient(true, lockfilePath)
+	client.discoverProcessConnections = func(context.Context) []connectionCandidate { return nil }
+	err := client.ApplySummonerSpells(context.Background(), domain.ApplySummonerSpellsRequest{
+		ChampionID: 240,
+		SpellIDs:   []int{4, 14},
+	})
+	if !errors.Is(err, ErrLCURequestFailed) {
+		t.Fatalf("expected ErrLCURequestFailed, got %v", err)
+	}
+	if errors.Is(err, ErrChampSelectUnavailable) {
+		t.Fatalf("expected request failure not to match ErrChampSelectUnavailable: %v", err)
+	}
+}
+
 func TestApplySummonerSpellsAllCandidatesFailRespectsPriority(t *testing.T) {
 	t.Parallel()
 

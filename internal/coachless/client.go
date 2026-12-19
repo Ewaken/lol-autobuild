@@ -10,6 +10,7 @@ import (
 
 	"github.com/cenkalti/backoff/v4"
 	"github.com/go-resty/resty/v2"
+	"github.com/rs/zerolog/log"
 
 	"github.com/controlado/lol-autobuild/internal/autobuild/domain"
 )
@@ -137,6 +138,7 @@ func (c *Client) GetItemStats(ctx context.Context, accessToken string, req domai
 }
 
 func (c *Client) doJSON(ctx context.Context, method, path, accessToken string, reqBody any, out any) error {
+	started := time.Now()
 	operation := func() error {
 		req := c.http.R().
 			SetContext(ctx).
@@ -151,18 +153,45 @@ func (c *Client) doJSON(ctx context.Context, method, path, accessToken string, r
 			req.SetBody(reqBody)
 		}
 
+		attemptStarted := time.Now()
 		resp, err := req.Execute(method, c.baseURL+path)
+		duration := time.Since(attemptStarted)
 		if err != nil {
+			log.Debug().Err(err).
+				Str("method", method).
+				Str("path", path).
+				Dur("duration", duration).
+				Msg("coachless request failed")
 			return err
 		}
 
-		if resp.StatusCode() >= http.StatusInternalServerError {
-			return fmt.Errorf("server error %d: %s", resp.StatusCode(), string(resp.Body()))
+		status := resp.StatusCode()
+		if status >= http.StatusInternalServerError {
+			log.Debug().
+				Int("status", status).
+				Str("method", method).
+				Str("path", path).
+				Dur("duration", duration).
+				Msg("coachless server error")
+			return fmt.Errorf("server error %d: %s", status, string(resp.Body()))
 		}
 
-		if resp.StatusCode() >= http.StatusBadRequest {
-			return backoff.Permanent(fmt.Errorf("request failed %d: %s", resp.StatusCode(), string(resp.Body())))
+		if status >= http.StatusBadRequest {
+			log.Debug().
+				Int("status", status).
+				Str("method", method).
+				Str("path", path).
+				Dur("duration", duration).
+				Msg("coachless request rejected")
+			return backoff.Permanent(fmt.Errorf("request failed %d: %s", status, string(resp.Body())))
 		}
+
+		log.Debug().
+			Int("status", status).
+			Str("method", method).
+			Str("path", path).
+			Dur("duration", duration).
+			Msg("coachless request completed")
 
 		if out != nil {
 			if err := c.http.JSONUnmarshal(resp.Body(), out); err != nil {
@@ -179,6 +208,13 @@ func (c *Client) doJSON(ctx context.Context, method, path, accessToken string, r
 	), ctx)
 
 	if err := backoff.Retry(operation, b); err != nil {
+		if ctx.Err() == nil {
+			log.Warn().Err(err).
+				Str("method", method).
+				Str("path", path).
+				Dur("duration", time.Since(started)).
+				Msg("coachless request failed")
+		}
 		return fmt.Errorf("coachless %s %s: %w", method, path, err)
 	}
 

@@ -170,6 +170,55 @@ func TestSyncMatchupBuild(t *testing.T) {
 	}
 }
 
+func TestSyncMatchupReportsSelectedMatchupBuild(t *testing.T) {
+	t.Parallel()
+
+	coachless := &coachlessStub{}
+	setValidMatchupStubs(coachless)
+	lcu := &lcuStub{detectedSelection: matchupSelection()}
+	svc, err := newTestService(coachless, lcu)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	got, err := svc.Sync(context.Background(), SyncRequest{
+		MatchupChampionIDs: []int{51},
+		ApplyRunes:         true,
+	})
+	if err != nil {
+		t.Fatalf("Sync() error = %v", err)
+	}
+	if !slices.Contains(got.Warnings, "selected matchup build: vs Ahri") {
+		t.Fatalf("warnings = %v, want selected matchup build warning", got.Warnings)
+	}
+}
+
+func TestSyncMatchupReportsMatchupChampionIDWithoutName(t *testing.T) {
+	t.Parallel()
+
+	selection := matchupSelection()
+	selection.EnemyChampions = []domain.ChampionRef{{ID: 51}}
+
+	coachless := &coachlessStub{}
+	setValidMatchupStubs(coachless)
+	lcu := &lcuStub{detectedSelection: selection}
+	svc, err := newTestService(coachless, lcu)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	got, err := svc.Sync(context.Background(), SyncRequest{
+		MatchupChampionIDs: []int{51},
+		ApplyRunes:         true,
+	})
+	if err != nil {
+		t.Fatalf("Sync() error = %v", err)
+	}
+	if !slices.Contains(got.Warnings, "selected matchup build: vs champion 51") {
+		t.Fatalf("warnings = %v, want matchup champion id warning", got.Warnings)
+	}
+}
+
 func TestSyncGeneralBuildUnchanged(t *testing.T) {
 	t.Parallel()
 

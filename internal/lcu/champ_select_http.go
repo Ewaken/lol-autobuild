@@ -17,7 +17,7 @@ func (c *Client) fetchChampSelectSession(ctx context.Context, info connectionInf
 		if errors.Is(err, errHTTPNotFound) {
 			return champSelectSession{}, ErrChampSelectUnavailable
 		}
-		return champSelectSession{}, fmt.Errorf("%w: %v", ErrChampSelectUnavailable, err)
+		return champSelectSession{}, fmt.Errorf("%w: %w", ErrLCURequestFailed, err)
 	}
 	return session, nil
 }
@@ -28,9 +28,20 @@ func (c *Client) fetchChampSelectSnapshot(ctx context.Context, info connectionIn
 		if errors.Is(err, errHTTPNotFound) {
 			return nil, domain.SnapshotAbsent, ErrChampSelectUnavailable
 		}
-		return nil, domain.SnapshotUnknown, fmt.Errorf("%w: %v", ErrChampSelectUnavailable, err)
+		return nil, domain.SnapshotUnknown, fmt.Errorf("%w: %w", ErrLCURequestFailed, err)
 	}
 	return slices.Clone(raw), domain.SnapshotPresent, nil
+}
+
+func champSelectFetchBase(err error) error {
+	switch {
+	case errors.Is(err, ErrChampSelectUnavailable):
+		return ErrChampSelectUnavailable
+	case errors.Is(err, ErrLCURequestFailed):
+		return ErrLCURequestFailed
+	default:
+		return nil
+	}
 }
 
 func (c *Client) patchSelectionSpells(ctx context.Context, info connectionInfo, spell1ID int, spell2ID int) error {
@@ -42,7 +53,7 @@ func (c *Client) patchSelectionSpells(ctx context.Context, info connectionInfo, 
 		if errors.Is(err, errHTTPNotFound) {
 			return ErrChampSelectUnavailable
 		}
-		return fmt.Errorf("%w: %v", ErrSummonerSpellsApplyFailed, err)
+		return fmt.Errorf("%w: %w", ErrSummonerSpellsApplyFailed, err)
 	}
 	return nil
 }

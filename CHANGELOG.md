@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Sync now logs its total duration, warnings, and error at info level, plus per-stage and Coachless request timings at debug level.
 - Matchup sync now fetches rune, spell, and item statistics in parallel with at most four concurrent Coachless requests, while preserving the same applied build and deterministic error priority.
 - Enemy selection in the local UI now accepts one champion. Clicking the selected champion clears the choice.
 - Matchup builds prefer at least 1000 observations per count-based stage, use low-sample rows with a visible warning when no candidate reaches that floor, and fall back to one general build only when filtered data is entirely unavailable. Secondary rune trees use Coachless percentages and are selected by highest occurrence.
@@ -50,5 +51,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Fixed
 
+- Successful matchup syncs now report `selected matchup build: vs <enemy>` in the sync warnings; they previously reported only the selected patch, which made them indistinguishable from a sync that used no matchup build.
+- LCU champ select fetch failures (timeouts, HTTP errors, transport errors) now report a League Client request failure instead of an unavailable champ select, and preserve the underlying error details.
 - Matchup rune pages no longer fall back systematically: secondary tree percentages are no longer compared to the 1000-observation count floor.
 - LCU connection discovery now also offers the League process' own lockfile when process arguments cannot be parsed (some Windows setups return the caller's own command line for every process).

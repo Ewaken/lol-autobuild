@@ -73,6 +73,7 @@ func (c *Client) ApplyItemSet(ctx context.Context, req domain.ApplyItemSetReques
 		ErrChampionSelectionChanged,
 		ErrChampionNotSelected,
 		ErrChampSelectUnavailable,
+		ErrLCURequestFailed,
 	)
 }
 

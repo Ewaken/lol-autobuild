@@ -7,6 +7,7 @@ const (
 	MessageCodeLCUNotConnected                 = "lcu.not_connected"
 	MessageCodeLCULockfileNotFound             = "lcu.lockfile_not_found"
 	MessageCodeLCUNotReachable                 = "lcu.not_reachable"
+	MessageCodeLCURequestFailed                = "lcu.request_failed"
 	MessageCodeLCUChampSelectUnavailable       = "lcu.champ_select_unavailable"
 	MessageCodeLCUChampionNotSelected          = "lcu.champion_not_selected"
 	MessageCodeCoachlessLoginMissing           = "coachless.login_missing"

@@ -57,6 +57,7 @@ func (c *Client) ApplySummonerSpells(ctx context.Context, req domain.ApplySummon
 		ErrChampionSelectionChanged,
 		ErrChampionNotSelected,
 		ErrChampSelectUnavailable,
+		ErrLCURequestFailed,
 	)
 }
 

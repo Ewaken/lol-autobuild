@@ -6,17 +6,41 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
+
+	"github.com/rs/zerolog/log"
 
 	"github.com/controlado/lol-autobuild/internal/autobuild/domain"
 )
 
 func (s *syncService) Sync(ctx context.Context, req SyncRequest) (SyncResult, error) {
+	started := time.Now()
+	result, err := s.sync(ctx, req)
+
+	event := log.Info().
+		Dur("duration", time.Since(started)).
+		Str("source", result.RecommendationSource).
+		Strs("warnings", result.Warnings)
+	if result.MatchupChampionID > 0 {
+		event = event.Int("matchup_champion_id", result.MatchupChampionID)
+	}
+	if err != nil {
+		event = event.Err(err)
+	}
+	event.Msg("sync finished")
+
+	return result, err
+}
+
+func (s *syncService) sync(ctx context.Context, req SyncRequest) (SyncResult, error) {
 	requestedMatchupIDs := distinctPositiveIDs(req.MatchupChampionIDs)
 	if len(requestedMatchupIDs) > domain.MaxMatchupChampionIDs {
 		return SyncResult{}, fmt.Errorf("too many matchup champions requested: %d (max %d)", len(requestedMatchupIDs), domain.MaxMatchupChampionIDs)
 	}
 
+	stage := time.Now()
 	selection, err := s.deps.LCU.DetectSelection(ctx)
+	logSyncStage("detect_selection", stage, err)
 	if err != nil {
 		return SyncResult{}, fmt.Errorf("detect local selection: %w", err)
 	}
@@ -31,7 +55,9 @@ func (s *syncService) Sync(ctx context.Context, req SyncRequest) (SyncResult, er
 		return SyncResult{}, fmt.Errorf("get token claims: %w", err)
 	}
 
+	stage = time.Now()
 	patches, err := s.deps.Coachless.GetPatches(ctx, accessToken)
+	logSyncStage("get_patches", stage, err)
 	if err != nil {
 		return SyncResult{}, fmt.Errorf("get patches: %w", err)
 	}
@@ -94,7 +120,9 @@ func (s *syncService) Sync(ctx context.Context, req SyncRequest) (SyncResult, er
 		matchupFilters := filters
 		matchupFilters.MatchupChampionIDs = matchupIDs
 
+		stage = time.Now()
 		matchup, err := s.recommendMatchup(ctx, accessToken, matchupFilters, selection, req)
+		logSyncStage("recommend_matchup", stage, err)
 		if err != nil {
 			if ctx.Err() != nil {
 				result.MatchupChampionID = matchupID
@@ -103,7 +131,9 @@ func (s *syncService) Sync(ctx context.Context, req SyncRequest) (SyncResult, er
 			}
 
 			result.Warnings = append(result.Warnings, MatchupFallbackWarning+": "+err.Error())
+			stage = time.Now()
 			rec, prepared, err = s.generalRecommendation(ctx, accessToken, filters)
+			logSyncStage("recommend_general_fallback", stage, err)
 			rec.source = RecommendationSourceGeneralFallback
 			rec.matchupChampionID = matchupID
 			if err != nil {
@@ -119,12 +149,14 @@ func (s *syncService) Sync(ctx context.Context, req SyncRequest) (SyncResult, er
 				hasRunePage:       req.ApplyRunes,
 				spellIDs:          matchup.spellIDs,
 				itemBlocks:        matchup.itemBlocks,
-				warnings:          matchup.warnings,
+				warnings:          append([]string{selectedMatchupWarning(selection, matchupID)}, matchup.warnings...),
 			}
 			prepared = true
 		}
 	} else {
+		stage = time.Now()
 		rec, prepared, err = s.generalRecommendation(ctx, accessToken, filters)
+		logSyncStage("recommend_general", stage, err)
 		if err != nil {
 			return result, err
 		}
@@ -252,7 +284,9 @@ func (s *syncService) confirmWrite(ctx context.Context, initial domain.DetectedS
 		return domain.DetectedSelection{}, err
 	}
 
+	stage := time.Now()
 	fresh, err := s.deps.LCU.DetectSelection(ctx)
+	logSyncStage("confirm_selection", stage, err)
 	if err != nil {
 		return domain.DetectedSelection{}, fmt.Errorf("refresh local selection: %w", err)
 	}
@@ -328,6 +362,18 @@ func selectedBuildWarning(build domain.RecommendedBuild) string {
 	return fmt.Sprintf("selected build: tier %s, %.1f%% win rate", label, build.Winrate)
 }
 
+func selectedMatchupWarning(selection domain.DetectedSelection, matchupID int) string {
+	label := fmt.Sprintf("champion %d", matchupID)
+	for _, enemy := range selection.EnemyChampions {
+		if enemy.ID == matchupID && enemy.Name != "" {
+			label = enemy.Name
+			break
+		}
+	}
+
+	return fmt.Sprintf("selected matchup build: vs %s", label)
+}
+
 func resolvePatch(rawPatch string, rawPatchAdditionsMode string, requestedPatchAdditions int, patches []domain.PatchInfo, subscribed bool) (domain.PatchFilter, string, []string, error) {
 	if len(patches) == 0 {
 		return domain.PatchFilter{}, "", nil, errors.New("no patch data available")
@@ -395,6 +441,16 @@ func resolvePatchAdditions(mode string, requestedPatchAdditions int, selectedPat
 		fmt.Sprintf("patch additions reduced from %d to %d because only %d previous patches are available", requestedPatchAdditions, maxAvailable, maxAvailable),
 	}
 	return maxAvailable, warnings, nil
+}
+
+func logSyncStage(stage string, started time.Time, err error) {
+	event := log.Debug().
+		Str("stage", stage).
+		Dur("duration", time.Since(started))
+	if err != nil {
+		event = event.Err(err)
+	}
+	event.Msg("sync stage")
 }
 
 func selectedPatchWarning(patchLabel string, patchAdditions int) string {

@@ -91,6 +91,7 @@ func (c *Client) ApplyRunePage(ctx context.Context, req domain.ApplyRunePageRequ
 		ErrChampionSelectionChanged,
 		ErrChampionNotSelected,
 		ErrChampSelectUnavailable,
+		ErrLCURequestFailed,
 	)
 }
 

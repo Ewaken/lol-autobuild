@@ -297,6 +297,11 @@ func TestAppMessageFromErr(t *testing.T) {
 			want: app.UserMessage{Code: app.MessageCodeLCUNotReachable, Text: "League Client is not reachable."},
 		},
 		{
+			name: "lcu request failed",
+			err:  fmt.Errorf("sync: %w", lcu.ErrLCURequestFailed),
+			want: app.UserMessage{Code: app.MessageCodeLCURequestFailed, Text: "League Client request failed."},
+		},
+		{
 			name: "champ select unavailable",
 			err:  fmt.Errorf("sync: %w", lcu.ErrChampSelectUnavailable),
 			want: app.UserMessage{Code: app.MessageCodeLCUChampSelectUnavailable, Text: "Champ select is not ready."},

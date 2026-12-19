@@ -25,6 +25,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ### Changed
 
+- Matchup sync now fetches rune, spell, and item statistics in parallel with at most four concurrent Coachless requests, while preserving the same applied build and deterministic error priority.
 - Enemy selection in the local UI now accepts one champion. Clicking the selected champion clears the choice.
 - Matchup builds prefer at least 1000 observations per count-based stage, use low-sample rows with a visible warning when no candidate reaches that floor, and fall back to one general build only when filtered data is entirely unavailable. Secondary rune trees use Coachless percentages and are selected by highest occurrence.
 - Manual sync and watcher cycles now share one sync lock, and stale selections stop later LCU writes while preserving writes that already succeeded.

@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"sync"
 
 	"github.com/controlado/lol-autobuild/internal/autobuild/domain"
 )
@@ -17,6 +18,25 @@ import (
 const matchupMinOccurrence = 1000
 
 const flashSummonerSpellID = 4
+
+// Matchup stage ranks encode the order of the former sequential flow: when
+// several stages fail, the lowest rank wins so warnings and fallbacks stay
+// deterministic. Keep new stages in dependency order.
+const (
+	matchupRankKeystone = iota + 1
+	matchupRankSecondaryTree
+	matchupRankPrimaryRunes
+	matchupRankSecondaryRunes
+	matchupRankShards
+	matchupRankPrimarySpell
+	matchupRankPartnerSpell
+	matchupRankStarterItem
+	matchupRankFirstCoreItem
+	matchupRankSecondCoreItem
+	matchupRankBoots
+	matchupRankThirdItem
+	matchupRankLateGame
+)
 
 type matchupCandidate struct {
 	ID         int
@@ -104,10 +124,17 @@ func firstID(candidates []matchupCandidate) (int, bool) {
 	return candidates[0].ID, true
 }
 
-func (s *syncService) matchupRunePage(ctx context.Context, token string, filters domain.CommonFilters, lowSample *bool) (domain.RunePage, error) {
-	keystones, err := s.deps.Coachless.GetKeystoneData(ctx, token, domain.KeystoneRequest{CommonFilters: filters})
-	if err != nil {
-		return domain.RunePage{}, fmt.Errorf("matchup keystone stats: %w", err)
+func (s *syncService) matchupRunePageRun(runner *matchupRunner, token string, filters domain.CommonFilters, lowSample *bool) (domain.RunePage, error) {
+	var keystones []domain.RuneStat
+	if err := runner.call(matchupRankKeystone, func(ctx context.Context) error {
+		stats, err := s.deps.Coachless.GetKeystoneData(ctx, token, domain.KeystoneRequest{CommonFilters: filters})
+		if err != nil {
+			return fmt.Errorf("matchup keystone stats: %w", err)
+		}
+		keystones = stats
+		return nil
+	}); err != nil {
+		return domain.RunePage{}, err
 	}
 
 	var keystone matchupCandidate
@@ -120,19 +147,73 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 		}
 	}
 	if !foundKeystone {
-		return domain.RunePage{}, errors.New("matchup keystone stats: no reliable keystone available")
+		return domain.RunePage{}, runner.fail(matchupRankKeystone, errors.New("matchup keystone stats: no reliable keystone available"))
 	}
 	noteLowSample(lowSample, keystone.Occurrence < matchupMinOccurrence)
 	primaryStyle, _ := domain.RuneStyleForKeystone(keystone.ID)
 
-	trees, err := s.deps.Coachless.GetSecondaryTreePlaycount(ctx, token, domain.SecondaryTreePlaycountRequest{
-		CommonFilters: filters,
-		Tree:          primaryStyle,
-		Keystone:      keystone.ID,
-	})
-	if err != nil {
-		return domain.RunePage{}, fmt.Errorf("matchup secondary tree stats: %w", err)
+	var (
+		trees       []domain.RuneTreePlaycount
+		treeErr     error
+		primaryRows domain.RuneStatsByRow
+		primaryErr  error
+		shards      domain.ShardStats
+		shardErr    error
+	)
+
+	var levelTwo sync.WaitGroup
+	levelTwo.Add(3)
+	go func() {
+		defer levelTwo.Done()
+		treeErr = runner.call(matchupRankSecondaryTree, func(ctx context.Context) error {
+			stats, err := s.deps.Coachless.GetSecondaryTreePlaycount(ctx, token, domain.SecondaryTreePlaycountRequest{
+				CommonFilters: filters,
+				Tree:          primaryStyle,
+				Keystone:      keystone.ID,
+			})
+			if err != nil {
+				return fmt.Errorf("matchup secondary tree stats: %w", err)
+			}
+			trees = stats
+			return nil
+		})
+	}()
+	go func() {
+		defer levelTwo.Done()
+		primaryErr = runner.call(matchupRankPrimaryRunes, func(ctx context.Context) error {
+			rows, err := s.deps.Coachless.GetRuneStatsForKeystoneAndTree(ctx, token, domain.RuneStatsRequest{
+				CommonFilters: filters,
+				Keystone:      keystone.ID,
+				MainTree:      primaryStyle,
+				TreeToLoad:    primaryStyle,
+			})
+			if err != nil {
+				return fmt.Errorf("matchup primary rune stats: %w", err)
+			}
+			primaryRows = rows
+			return nil
+		})
+	}()
+	go func() {
+		defer levelTwo.Done()
+		shardErr = runner.call(matchupRankShards, func(ctx context.Context) error {
+			stats, err := s.deps.Coachless.GetShardStatsForKeystoneAndTree(ctx, token, domain.ShardStatsRequest{
+				CommonFilters: filters,
+				Keystone:      keystone.ID,
+			})
+			if err != nil {
+				return fmt.Errorf("matchup shard stats: %w", err)
+			}
+			shards = stats
+			return nil
+		})
+	}()
+	levelTwo.Wait()
+
+	if treeErr != nil {
+		return domain.RunePage{}, treeErr
 	}
+
 	secondaryTrees := make([]domain.RuneTreePlaycount, 0, len(trees))
 	for _, tree := range trees {
 		if !domain.IsStyle(tree.Tree) || tree.Tree == primaryStyle {
@@ -145,7 +226,7 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 		secondaryTrees = append(secondaryTrees, tree)
 	}
 	if len(secondaryTrees) == 0 {
-		return domain.RunePage{}, errors.New("matchup secondary tree stats: no reliable secondary tree available")
+		return domain.RunePage{}, runner.fail(matchupRankSecondaryTree, errors.New("matchup secondary tree stats: no reliable secondary tree available"))
 	}
 	slices.SortFunc(secondaryTrees, func(a, b domain.RuneTreePlaycount) int {
 		if byOccurrence := cmp.Compare(b.Occurrence, a.Occurrence); byOccurrence != 0 {
@@ -155,30 +236,29 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 	})
 	secondaryStyle := secondaryTrees[0].Tree
 
-	primaryRows, err := s.deps.Coachless.GetRuneStatsForKeystoneAndTree(ctx, token, domain.RuneStatsRequest{
-		CommonFilters: filters,
-		Keystone:      keystone.ID,
-		MainTree:      primaryStyle,
-		TreeToLoad:    primaryStyle,
-	})
-	if err != nil {
-		return domain.RunePage{}, fmt.Errorf("matchup primary rune stats: %w", err)
+	if primaryErr != nil {
+		return domain.RunePage{}, primaryErr
 	}
-	secondaryRows, err := s.deps.Coachless.GetRuneStatsForKeystoneAndTree(ctx, token, domain.RuneStatsRequest{
-		CommonFilters: filters,
-		Keystone:      keystone.ID,
-		MainTree:      primaryStyle,
-		TreeToLoad:    secondaryStyle,
+
+	var secondaryRows domain.RuneStatsByRow
+	secondaryErr := runner.call(matchupRankSecondaryRunes, func(ctx context.Context) error {
+		rows, err := s.deps.Coachless.GetRuneStatsForKeystoneAndTree(ctx, token, domain.RuneStatsRequest{
+			CommonFilters: filters,
+			Keystone:      keystone.ID,
+			MainTree:      primaryStyle,
+			TreeToLoad:    secondaryStyle,
+		})
+		if err != nil {
+			return fmt.Errorf("matchup secondary rune stats: %w", err)
+		}
+		secondaryRows = rows
+		return nil
 	})
-	if err != nil {
-		return domain.RunePage{}, fmt.Errorf("matchup secondary rune stats: %w", err)
+	if secondaryErr != nil {
+		return domain.RunePage{}, secondaryErr
 	}
-	shards, err := s.deps.Coachless.GetShardStatsForKeystoneAndTree(ctx, token, domain.ShardStatsRequest{
-		CommonFilters: filters,
-		Keystone:      keystone.ID,
-	})
-	if err != nil {
-		return domain.RunePage{}, fmt.Errorf("matchup shard stats: %w", err)
+	if shardErr != nil {
+		return domain.RunePage{}, shardErr
 	}
 
 	perkIDs := []int{keystone.ID}
@@ -186,7 +266,7 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 		ranked := rankMatchupCandidates(runeCandidates(row))
 		id, ok := firstID(ranked)
 		if !ok {
-			return domain.RunePage{}, fmt.Errorf("matchup primary rune stats: row %d has no reliable rune", rowIndex+1)
+			return domain.RunePage{}, runner.fail(matchupRankPrimaryRunes, fmt.Errorf("matchup primary rune stats: row %d has no reliable rune", rowIndex+1))
 		}
 		noteLowSample(lowSample, ranked[0].Occurrence < matchupMinOccurrence)
 		perkIDs = append(perkIDs, id)
@@ -206,7 +286,7 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 		picks = append(picks, secondaryPick{row: rowIndex, candidate: ranked[0]})
 	}
 	if len(picks) < 2 {
-		return domain.RunePage{}, errors.New("matchup secondary rune stats: fewer than two reliable rows available")
+		return domain.RunePage{}, runner.fail(matchupRankSecondaryRunes, errors.New("matchup secondary rune stats: fewer than two reliable rows available"))
 	}
 	slices.SortFunc(picks, func(a, b secondaryPick) int {
 		if byWPA := cmp.Compare(b.candidate.WPAOverall, a.candidate.WPAOverall); byWPA != 0 {
@@ -226,7 +306,7 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 	seenRunes := make(map[int]struct{}, len(perkIDs))
 	for _, id := range perkIDs {
 		if _, duplicated := seenRunes[id]; duplicated {
-			return domain.RunePage{}, fmt.Errorf("matchup rune stats: duplicate rune %d", id)
+			return domain.RunePage{}, runner.fail(matchupRankSecondaryRunes, fmt.Errorf("matchup rune stats: duplicate rune %d", id))
 		}
 		seenRunes[id] = struct{}{}
 	}
@@ -235,7 +315,7 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 		ranked := rankMatchupCandidates(runeCandidates(row))
 		id, ok := firstID(ranked)
 		if !ok {
-			return domain.RunePage{}, errors.New("matchup shard stats: a shard category has no reliable shard")
+			return domain.RunePage{}, runner.fail(matchupRankShards, errors.New("matchup shard stats: a shard category has no reliable shard"))
 		}
 		noteLowSample(lowSample, ranked[0].Occurrence < matchupMinOccurrence)
 		perkIDs = append(perkIDs, id)
@@ -248,13 +328,20 @@ func (s *syncService) matchupRunePage(ctx context.Context, token string, filters
 	}, nil
 }
 
-func (s *syncService) bestSpellID(ctx context.Context, token string, filters domain.CommonFilters, pairedSpell *int, excluded int, lowSample *bool) (int, error) {
-	stats, err := s.deps.Coachless.GetSummonerSpellStats(ctx, token, domain.SummonerSpellStatsRequest{
-		CommonFilters: filters,
-		PairedSpell:   pairedSpell,
-	})
-	if err != nil {
-		return 0, fmt.Errorf("matchup summoner spell stats: %w", err)
+func (s *syncService) bestSpellIDRun(runner *matchupRunner, rank int, token string, filters domain.CommonFilters, pairedSpell *int, excluded int, lowSample *bool) (int, error) {
+	var stats []domain.SummonerSpellStat
+	if err := runner.call(rank, func(ctx context.Context) error {
+		got, err := s.deps.Coachless.GetSummonerSpellStats(ctx, token, domain.SummonerSpellStatsRequest{
+			CommonFilters: filters,
+			PairedSpell:   pairedSpell,
+		})
+		if err != nil {
+			return fmt.Errorf("matchup summoner spell stats: %w", err)
+		}
+		stats = got
+		return nil
+	}); err != nil {
+		return 0, err
 	}
 	for _, candidate := range rankMatchupCandidates(spellCandidates(stats)) {
 		if candidate.ID == excluded {
@@ -263,18 +350,18 @@ func (s *syncService) bestSpellID(ctx context.Context, token string, filters dom
 		noteLowSample(lowSample, candidate.Occurrence < matchupMinOccurrence)
 		return candidate.ID, nil
 	}
-	return 0, errors.New("matchup summoner spell stats: no reliable summoner spell available")
+	return 0, runner.fail(rank, errors.New("matchup summoner spell stats: no reliable summoner spell available"))
 }
 
-func (s *syncService) matchupSpellIDs(ctx context.Context, token string, filters domain.CommonFilters, selection domain.DetectedSelection, keepFlash bool, lowSample *bool) ([]int, error) {
+func (s *syncService) matchupSpellIDsRun(runner *matchupRunner, token string, filters domain.CommonFilters, selection domain.DetectedSelection, keepFlash bool, lowSample *bool) ([]int, error) {
 	if keepFlash {
 		spell1ID, spell2ID := selection.CurrentSpell1ID, selection.CurrentSpell2ID
 		if spell1ID <= 0 || spell2ID <= 0 || spell1ID == spell2ID {
-			return nil, errors.New("matchup summoner spell stats: current summoner spells are unavailable while keepFlash is enabled")
+			return nil, runner.fail(matchupRankPrimarySpell, errors.New("matchup summoner spell stats: current summoner spells are unavailable while keepFlash is enabled"))
 		}
 		if spell1ID == flashSummonerSpellID || spell2ID == flashSummonerSpellID {
 			paired := flashSummonerSpellID
-			partnerID, err := s.bestSpellID(ctx, token, filters, &paired, flashSummonerSpellID, lowSample)
+			partnerID, err := s.bestSpellIDRun(runner, matchupRankPrimarySpell, token, filters, &paired, flashSummonerSpellID, lowSample)
 			if err != nil {
 				return nil, err
 			}
@@ -285,77 +372,105 @@ func (s *syncService) matchupSpellIDs(ctx context.Context, token string, filters
 		}
 	}
 
-	firstSpellID, err := s.bestSpellID(ctx, token, filters, nil, 0, lowSample)
+	firstSpellID, err := s.bestSpellIDRun(runner, matchupRankPrimarySpell, token, filters, nil, 0, lowSample)
 	if err != nil {
 		return nil, err
 	}
-	partnerID, err := s.bestSpellID(ctx, token, filters, &firstSpellID, firstSpellID, lowSample)
+	partnerID, err := s.bestSpellIDRun(runner, matchupRankPartnerSpell, token, filters, &firstSpellID, firstSpellID, lowSample)
 	if err != nil {
 		return nil, err
 	}
 	return []int{firstSpellID, partnerID}, nil
 }
 
-func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filters domain.CommonFilters, position domain.Position, lowSample *bool) ([]domain.ApplyItemSetBlock, []string, error) {
-	load := func(req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
-		req.CommonFilters = filters
-		stats, err := s.deps.Coachless.GetItemStats(ctx, token, req)
-		if err != nil {
-			return nil, fmt.Errorf("matchup item stats: %w", err)
-		}
-		return stats, nil
+func (s *syncService) matchupItemBlocksRun(runner *matchupRunner, token string, filters domain.CommonFilters, position domain.Position, lowSample *bool) ([]domain.ApplyItemSetBlock, []string, error) {
+	load := func(rank int, req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
+		var stats []domain.ItemStat
+		err := runner.call(rank, func(ctx context.Context) error {
+			req.CommonFilters = filters
+			got, err := s.deps.Coachless.GetItemStats(ctx, token, req)
+			if err != nil {
+				return fmt.Errorf("matchup item stats: %w", err)
+			}
+			stats = got
+			return nil
+		})
+		return stats, err
 	}
-
-	used := map[int]struct{}{}
-	starterStats, err := load(domain.ItemStatsRequest{ItemType: 6})
-	if err != nil {
-		return nil, nil, err
-	}
-	starterID, ok, low := bestItemID(starterStats, used)
-	if !ok {
-		return nil, nil, errors.New("matchup item stats: no reliable starter item available")
-	}
-	noteLowSample(lowSample, low)
-	used[starterID] = struct{}{}
 
 	firstType := 1
 	if position.IsSupport() {
 		firstType = 3
 	}
-	firstStats, err := load(domain.ItemStatsRequest{
-		ItemType:            firstType,
-		ItemSlots:           []int{1},
-		IncludeSupportItems: true,
-	})
-	if err != nil {
-		return nil, nil, err
+
+	var (
+		starterStats []domain.ItemStat
+		starterErr   error
+		firstStats   []domain.ItemStat
+		firstErr     error
+		bootsStats   []domain.ItemStat
+		bootsErr     error
+	)
+
+	var levelOne sync.WaitGroup
+	levelOne.Add(3)
+	go func() {
+		defer levelOne.Done()
+		starterStats, starterErr = load(matchupRankStarterItem, domain.ItemStatsRequest{ItemType: 6})
+	}()
+	go func() {
+		defer levelOne.Done()
+		firstStats, firstErr = load(matchupRankFirstCoreItem, domain.ItemStatsRequest{
+			ItemType:            firstType,
+			ItemSlots:           []int{1},
+			IncludeSupportItems: true,
+		})
+	}()
+	go func() {
+		defer levelOne.Done()
+		bootsStats, bootsErr = load(matchupRankBoots, domain.ItemStatsRequest{ItemType: 2})
+	}()
+	levelOne.Wait()
+
+	used := map[int]struct{}{}
+	if starterErr != nil {
+		return nil, nil, starterErr
+	}
+	starterID, ok, low := bestItemID(starterStats, used)
+	if !ok {
+		return nil, nil, runner.fail(matchupRankStarterItem, errors.New("matchup item stats: no reliable starter item available"))
+	}
+	noteLowSample(lowSample, low)
+	used[starterID] = struct{}{}
+
+	if firstErr != nil {
+		return nil, nil, firstErr
 	}
 	firstLegendaryID, ok, low := bestItemID(firstStats, used)
 	if !ok {
-		return nil, nil, errors.New("matchup item stats: no reliable first core item available")
+		return nil, nil, runner.fail(matchupRankFirstCoreItem, errors.New("matchup item stats: no reliable first core item available"))
 	}
 	noteLowSample(lowSample, low)
 	used[firstLegendaryID] = struct{}{}
 
-	secondStats, err := load(domain.ItemStatsRequest{
+	secondStats, secondErr := load(matchupRankSecondCoreItem, domain.ItemStatsRequest{
 		ItemType:         1,
 		ItemSlots:        []int{2},
 		FirstLegendaryID: &firstLegendaryID,
 	})
-	if err != nil {
-		return nil, nil, err
+	if secondErr != nil {
+		return nil, nil, secondErr
 	}
 	secondLegendaryID, ok, low := bestItemID(secondStats, used)
 	if !ok {
-		return nil, nil, errors.New("matchup item stats: no reliable second core item available")
+		return nil, nil, runner.fail(matchupRankSecondCoreItem, errors.New("matchup item stats: no reliable second core item available"))
 	}
 	noteLowSample(lowSample, low)
 	used[secondLegendaryID] = struct{}{}
 
 	var warnings []string
-	bootsStats, err := load(domain.ItemStatsRequest{ItemType: 2})
-	if err != nil {
-		return nil, nil, err
+	if bootsErr != nil {
+		return nil, nil, bootsErr
 	}
 	bootsID, hasBoots, low := bestItemID(bootsStats, used)
 	if hasBoots {
@@ -365,30 +480,47 @@ func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filte
 		warnings = append(warnings, "matchup item stats: no reliable boots item was available")
 	}
 
-	thirdStats, err := load(domain.ItemStatsRequest{
-		ItemType:          1,
-		ItemSlots:         []int{3},
-		FirstLegendaryID:  &firstLegendaryID,
-		SecondLegendaryID: &secondLegendaryID,
-	})
-	if err != nil {
-		return nil, nil, err
+	var (
+		thirdStats []domain.ItemStat
+		thirdErr   error
+		lateStats  []domain.ItemStat
+		lateErr    error
+	)
+
+	var levelThree sync.WaitGroup
+	levelThree.Add(2)
+	go func() {
+		defer levelThree.Done()
+		thirdStats, thirdErr = load(matchupRankThirdItem, domain.ItemStatsRequest{
+			ItemType:          1,
+			ItemSlots:         []int{3},
+			FirstLegendaryID:  &firstLegendaryID,
+			SecondLegendaryID: &secondLegendaryID,
+		})
+	}()
+	go func() {
+		defer levelThree.Done()
+		lateStats, lateErr = load(matchupRankLateGame, domain.ItemStatsRequest{
+			ItemType:          1,
+			ItemSlots:         []int{4, 5, 6},
+			FirstLegendaryID:  &firstLegendaryID,
+			SecondLegendaryID: &secondLegendaryID,
+		})
+	}()
+	levelThree.Wait()
+
+	if thirdErr != nil {
+		return nil, nil, thirdErr
 	}
 	thirdID, ok, low := bestItemID(thirdStats, used)
 	if !ok {
-		return nil, nil, errors.New("matchup item stats: no reliable third item available")
+		return nil, nil, runner.fail(matchupRankThirdItem, errors.New("matchup item stats: no reliable third item available"))
 	}
 	noteLowSample(lowSample, low)
 	used[thirdID] = struct{}{}
 
-	lateStats, err := load(domain.ItemStatsRequest{
-		ItemType:          1,
-		ItemSlots:         []int{4, 5, 6},
-		FirstLegendaryID:  &firstLegendaryID,
-		SecondLegendaryID: &secondLegendaryID,
-	})
-	if err != nil {
-		return nil, nil, err
+	if lateErr != nil {
+		return nil, nil, lateErr
 	}
 	lateIDs := make([]int, 0, 3)
 	for _, candidate := range rankMatchupCandidates(itemCandidates(lateStats)) {
@@ -433,31 +565,60 @@ func (s *syncService) recommendMatchup(ctx context.Context, token string, filter
 		return matchupRecommendation{}, errors.New("matchup recommendation requires exactly one enemy champion")
 	}
 
-	var recommendation matchupRecommendation
-	var lowSample bool
+	runner := newMatchupRunner(ctx)
+	var (
+		wg             sync.WaitGroup
+		runePage       domain.RunePage
+		spellIDs       []int
+		itemBlocks     []domain.ApplyItemSetBlock
+		itemWarnings   []string
+		runeLowSample  bool
+		spellLowSample bool
+		itemLowSample  bool
+		runeErr        error
+		spellErr       error
+		itemErr        error
+	)
+
 	if req.ApplyRunes {
-		page, err := s.matchupRunePage(ctx, token, filters, &lowSample)
-		if err != nil {
-			return matchupRecommendation{}, err
-		}
-		recommendation.runePage = page
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			runePage, runeErr = s.matchupRunePageRun(runner, token, filters, &runeLowSample)
+		}()
 	}
 	if req.ApplySpells {
-		spellIDs, err := s.matchupSpellIDs(ctx, token, filters, selection, req.KeepFlash, &lowSample)
-		if err != nil {
-			return matchupRecommendation{}, err
-		}
-		recommendation.spellIDs = spellIDs
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			spellIDs, spellErr = s.matchupSpellIDsRun(runner, token, filters, selection, req.KeepFlash, &spellLowSample)
+		}()
 	}
 	if req.ApplyItems {
-		blocks, warnings, err := s.matchupItemBlocks(ctx, token, filters, selection.Position, &lowSample)
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			itemBlocks, itemWarnings, itemErr = s.matchupItemBlocksRun(runner, token, filters, selection.Position, &itemLowSample)
+		}()
+	}
+	wg.Wait()
+
+	if err := runner.result(); err != nil {
+		return matchupRecommendation{}, err
+	}
+	for _, err := range []error{runeErr, spellErr, itemErr} {
 		if err != nil {
 			return matchupRecommendation{}, err
 		}
-		recommendation.itemBlocks = blocks
-		recommendation.warnings = warnings
 	}
-	if lowSample {
+
+	recommendation := matchupRecommendation{
+		runePage:   runePage,
+		spellIDs:   spellIDs,
+		itemBlocks: itemBlocks,
+		warnings:   itemWarnings,
+	}
+	if runeLowSample || spellLowSample || itemLowSample {
 		recommendation.warnings = append(recommendation.warnings, MatchupLowSampleWarning)
 	}
 	return recommendation, nil

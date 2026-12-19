@@ -7,7 +7,10 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/controlado/lol-autobuild/internal/autobuild/domain"
 )
@@ -19,8 +22,28 @@ func newMatchupService(coachless *coachlessStub) *syncService {
 	}}
 }
 
-func ptrTo(value int) *int {
-	return &value
+func (s *syncService) matchupRunePage(ctx context.Context, token string, filters domain.CommonFilters, lowSample *bool) (domain.RunePage, error) {
+	runner := newMatchupRunner(ctx)
+	return s.matchupRunePageRun(runner, token, filters, lowSample)
+}
+
+func (s *syncService) matchupSpellIDs(ctx context.Context, token string, filters domain.CommonFilters, selection domain.DetectedSelection, keepFlash bool, lowSample *bool) ([]int, error) {
+	runner := newMatchupRunner(ctx)
+	return s.matchupSpellIDsRun(runner, token, filters, selection, keepFlash, lowSample)
+}
+
+func (s *syncService) matchupItemBlocks(ctx context.Context, token string, filters domain.CommonFilters, position domain.Position, lowSample *bool) ([]domain.ApplyItemSetBlock, []string, error) {
+	runner := newMatchupRunner(ctx)
+	return s.matchupItemBlocksRun(runner, token, filters, position, lowSample)
+}
+
+func findItemStatsCall(calls []domain.ItemStatsRequest, match func(domain.ItemStatsRequest) bool) (domain.ItemStatsRequest, bool) {
+	for _, call := range calls {
+		if match(call) {
+			return call, true
+		}
+	}
+	return domain.ItemStatsRequest{}, false
 }
 
 func TestMatchupCandidateRanking(t *testing.T) {
@@ -162,10 +185,15 @@ func TestMatchupRunePage(t *testing.T) {
 	if len(stub.runeStatsCalls) != 2 {
 		t.Fatalf("rune stats calls = %d, want 2", len(stub.runeStatsCalls))
 	}
+	loadedTrees := make(map[int]bool, len(stub.runeStatsCalls))
 	for _, call := range stub.runeStatsCalls {
 		if call.Keystone != domain.RuneKeystoneConqueror || call.MainTree != domain.RuneStylePrecision {
 			t.Fatalf("rune stats request = %+v, want keystone %d and main tree %d", call, domain.RuneKeystoneConqueror, domain.RuneStylePrecision)
 		}
+		loadedTrees[call.TreeToLoad] = true
+	}
+	if !loadedTrees[domain.RuneStylePrecision] || !loadedTrees[domain.RuneStyleDomination] {
+		t.Fatalf("rune stats trees = %v, want primary %d and secondary %d", loadedTrees, domain.RuneStylePrecision, domain.RuneStyleDomination)
 	}
 	if len(stub.shardCalls) != 1 {
 		t.Fatalf("shard calls = %d, want 1", len(stub.shardCalls))
@@ -418,28 +446,44 @@ func TestMatchupItemStages(t *testing.T) {
 			}
 		}
 
-		first := stub.itemStatsCalls[1]
-		if first.ItemType != 1 || !slices.Equal(first.ItemSlots, []int{1}) || !first.IncludeSupportItems {
-			t.Fatalf("first core request = %+v, want type 1 slot [1] with support items", first)
+		starter, ok := findItemStatsCall(stub.itemStatsCalls, func(req domain.ItemStatsRequest) bool {
+			return req.ItemType == 6 && len(req.ItemSlots) == 0
+		})
+		if !ok || starter.IncludeSupportItems {
+			t.Fatalf("starter request = %+v/%v, want type 6 without slots or support items", starter, ok)
 		}
-		second := stub.itemStatsCalls[2]
-		if second.ItemType != 1 || second.FirstLegendaryID == nil || *second.FirstLegendaryID != 6672 || second.IncludeSupportItems {
-			t.Fatalf("second core request = %+v, want first legendary 6672 without support items", second)
+		first, ok := findItemStatsCall(stub.itemStatsCalls, func(req domain.ItemStatsRequest) bool {
+			return req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{1})
+		})
+		if !ok || !first.IncludeSupportItems {
+			t.Fatalf("first core request = %+v/%v, want type 1 slot [1] with support items", first, ok)
 		}
-		boots := stub.itemStatsCalls[3]
-		if boots.ItemType != 2 || len(boots.ItemSlots) != 0 || boots.IncludeSupportItems {
-			t.Fatalf("boots request = %+v, want type 2 without slots or support items", boots)
+		second, ok := findItemStatsCall(stub.itemStatsCalls, func(req domain.ItemStatsRequest) bool {
+			return req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{2})
+		})
+		if !ok || second.FirstLegendaryID == nil || *second.FirstLegendaryID != 6672 || second.IncludeSupportItems {
+			t.Fatalf("second core request = %+v/%v, want first legendary 6672 without support items", second, ok)
 		}
-		third := stub.itemStatsCalls[4]
-		if third.FirstLegendaryID == nil || *third.FirstLegendaryID != 6672 ||
+		boots, ok := findItemStatsCall(stub.itemStatsCalls, func(req domain.ItemStatsRequest) bool {
+			return req.ItemType == 2
+		})
+		if !ok || len(boots.ItemSlots) != 0 || boots.IncludeSupportItems {
+			t.Fatalf("boots request = %+v/%v, want type 2 without slots or support items", boots, ok)
+		}
+		third, ok := findItemStatsCall(stub.itemStatsCalls, func(req domain.ItemStatsRequest) bool {
+			return req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{3})
+		})
+		if !ok || third.FirstLegendaryID == nil || *third.FirstLegendaryID != 6672 ||
 			third.SecondLegendaryID == nil || *third.SecondLegendaryID != 3031 {
-			t.Fatalf("third item request = %+v, want first 6672 and second 3031", third)
+			t.Fatalf("third item request = %+v/%v, want first 6672 and second 3031", third, ok)
 		}
-		late := stub.itemStatsCalls[5]
-		if !slices.Equal(late.ItemSlots, []int{4, 5, 6}) ||
+		late, ok := findItemStatsCall(stub.itemStatsCalls, func(req domain.ItemStatsRequest) bool {
+			return slices.Equal(req.ItemSlots, []int{4, 5, 6})
+		})
+		if !ok ||
 			late.FirstLegendaryID == nil || *late.FirstLegendaryID != 6672 ||
 			late.SecondLegendaryID == nil || *late.SecondLegendaryID != 3031 {
-			t.Fatalf("late game request = %+v, want slots [4 5 6] with first 6672 and second 3031", late)
+			t.Fatalf("late game request = %+v/%v, want slots [4 5 6] with first 6672 and second 3031", late, ok)
 		}
 	})
 
@@ -475,9 +519,14 @@ func TestMatchupItemStages(t *testing.T) {
 		if len(blocks) != 4 || !slices.Equal(blocks[1].ItemIDs, []int{3853, 3031, 3006}) {
 			t.Fatalf("support blocks = %+v, want core build starting with 3853", blocks)
 		}
-		first := stub.itemStatsCalls[1]
-		if first.ItemType != 3 || !first.IncludeSupportItems || !slices.Equal(first.ItemSlots, []int{1}) {
-			t.Fatalf("support first request = %+v, want type 3 slot [1] with support items", first)
+		if len(stub.itemStatsCalls) != 6 {
+			t.Fatalf("support item stats calls = %d, want 6", len(stub.itemStatsCalls))
+		}
+		first, ok := findItemStatsCall(stub.itemStatsCalls, func(req domain.ItemStatsRequest) bool {
+			return req.ItemType == 3 && slices.Equal(req.ItemSlots, []int{1})
+		})
+		if !ok || !first.IncludeSupportItems {
+			t.Fatalf("support first request = %+v/%v, want type 3 slot [1] with support items", first, ok)
 		}
 	})
 
@@ -486,10 +535,10 @@ func TestMatchupItemStages(t *testing.T) {
 
 		stub := &coachlessStub{}
 		stub.itemStatsFn = func(_ context.Context, _ string, req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
-			switch {
-			case req.ItemType == 6:
+			switch req.ItemType {
+			case 6:
 				return []domain.ItemStat{{ItemID: 1055, WPAOverall: 0.5, Occurrence: 3000}}, nil
-			case req.ItemType == 2:
+			case 2:
 				return nil, nil
 			default:
 				id := 1000 + req.ItemType
@@ -618,5 +667,432 @@ func TestRecommendMatchupUsesOnlyEnabledComponents(t *testing.T) {
 
 	if _, err := service.recommendMatchup(context.Background(), "t", filters, selection, SyncRequest{ApplyRunes: true, ApplyItems: true, ApplySpells: true}); err == nil {
 		t.Fatal("expected spells error from stub with no partner")
+	}
+}
+
+const stageBarrierGuard = 3 * time.Second
+
+type stageBarrier struct {
+	mu      sync.Mutex
+	want    int
+	arrived map[string]struct{}
+	ready   chan struct{}
+}
+
+func newStageBarrier(want int) *stageBarrier {
+	return &stageBarrier{
+		want:    want,
+		arrived: make(map[string]struct{}),
+		ready:   make(chan struct{}),
+	}
+}
+
+func (b *stageBarrier) arrive(ctx context.Context, name string) error {
+	b.mu.Lock()
+	if _, exists := b.arrived[name]; !exists {
+		b.arrived[name] = struct{}{}
+		if len(b.arrived) == b.want {
+			close(b.ready)
+		}
+	}
+	b.mu.Unlock()
+
+	timer := time.NewTimer(stageBarrierGuard)
+	defer timer.Stop()
+	select {
+	case <-b.ready:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return fmt.Errorf("stage barrier timeout: %s did not overlap with peers", name)
+	}
+}
+
+func TestMatchupStagesRunConcurrently(t *testing.T) {
+	t.Parallel()
+
+	t.Run("rune level two", func(t *testing.T) {
+		t.Parallel()
+
+		barrier := newStageBarrier(3)
+		stub := &coachlessStub{}
+		setValidRuneStubs(stub)
+
+		previousTree := stub.treeFn
+		stub.treeFn = func(ctx context.Context, token string, req domain.SecondaryTreePlaycountRequest) ([]domain.RuneTreePlaycount, error) {
+			if err := barrier.arrive(ctx, "secondary tree"); err != nil {
+				return nil, err
+			}
+			return previousTree(ctx, token, req)
+		}
+		previousRuneStats := stub.runeStatsFn
+		stub.runeStatsFn = func(ctx context.Context, token string, req domain.RuneStatsRequest) (domain.RuneStatsByRow, error) {
+			if req.TreeToLoad == domain.RuneStylePrecision {
+				if err := barrier.arrive(ctx, "primary rune rows"); err != nil {
+					return domain.RuneStatsByRow{}, err
+				}
+			}
+			return previousRuneStats(ctx, token, req)
+		}
+		previousShards := stub.shardFn
+		stub.shardFn = func(ctx context.Context, token string, req domain.ShardStatsRequest) (domain.ShardStats, error) {
+			if err := barrier.arrive(ctx, "shards"); err != nil {
+				return domain.ShardStats{}, err
+			}
+			return previousShards(ctx, token, req)
+		}
+
+		service := newMatchupService(stub)
+		filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
+		if _, err := service.matchupRunePage(context.Background(), "t", filters, nil); err != nil {
+			t.Fatalf("matchupRunePage() error = %v", err)
+		}
+	})
+
+	t.Run("item levels", func(t *testing.T) {
+		t.Parallel()
+
+		levelOne := newStageBarrier(3)
+		levelThree := newStageBarrier(2)
+		stub := &coachlessStub{}
+		stub.itemStatsFn = func(ctx context.Context, _ string, req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
+			switch {
+			case req.ItemType == 6:
+				if err := levelOne.arrive(ctx, "starter"); err != nil {
+					return nil, err
+				}
+				return []domain.ItemStat{{ItemID: 1055, WPAOverall: 0.5, Occurrence: 3000}}, nil
+			case req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{1}):
+				if err := levelOne.arrive(ctx, "first legendary"); err != nil {
+					return nil, err
+				}
+				return []domain.ItemStat{{ItemID: 6672, WPAOverall: 0.6, Occurrence: 3000}}, nil
+			case req.ItemType == 2:
+				if err := levelOne.arrive(ctx, "boots"); err != nil {
+					return nil, err
+				}
+				return []domain.ItemStat{{ItemID: 3006, WPAOverall: 0.5, Occurrence: 3000}}, nil
+			case req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{2}):
+				return []domain.ItemStat{{ItemID: 3031, WPAOverall: 0.5, Occurrence: 3000}}, nil
+			case req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{3}):
+				if err := levelThree.arrive(ctx, "third item"); err != nil {
+					return nil, err
+				}
+				return []domain.ItemStat{{ItemID: 3036, WPAOverall: 0.5, Occurrence: 3000}}, nil
+			case req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{4, 5, 6}):
+				if err := levelThree.arrive(ctx, "late game"); err != nil {
+					return nil, err
+				}
+				return []domain.ItemStat{{ItemID: 3116, WPAOverall: 0.5, Occurrence: 3000}}, nil
+			default:
+				return nil, fmt.Errorf("unexpected item request: %+v", req)
+			}
+		}
+
+		service := newMatchupService(stub)
+		filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
+		blocks, _, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC, nil)
+		if err != nil {
+			t.Fatalf("matchupItemBlocks() error = %v", err)
+		}
+		if len(blocks) != 4 {
+			t.Fatalf("blocks = %+v, want four blocks", blocks)
+		}
+	})
+
+	t.Run("recommend matchup branches", func(t *testing.T) {
+		t.Parallel()
+
+		barrier := newStageBarrier(3)
+		stub := &coachlessStub{}
+		setValidMatchupStubs(stub)
+
+		previousKeystone := stub.keystoneFn
+		stub.keystoneFn = func(ctx context.Context, token string, req domain.KeystoneRequest) ([]domain.RuneStat, error) {
+			if err := barrier.arrive(ctx, "rune keystone"); err != nil {
+				return nil, err
+			}
+			return previousKeystone(ctx, token, req)
+		}
+		previousSpells := stub.spellStatsFn
+		stub.spellStatsFn = func(ctx context.Context, token string, req domain.SummonerSpellStatsRequest) ([]domain.SummonerSpellStat, error) {
+			if req.PairedSpell == nil {
+				if err := barrier.arrive(ctx, "first spell"); err != nil {
+					return nil, err
+				}
+			}
+			return previousSpells(ctx, token, req)
+		}
+		previousItems := stub.itemStatsFn
+		stub.itemStatsFn = func(ctx context.Context, token string, req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
+			if req.ItemType == 6 {
+				if err := barrier.arrive(ctx, "starter item"); err != nil {
+					return nil, err
+				}
+			}
+			return previousItems(ctx, token, req)
+		}
+
+		service := newMatchupService(stub)
+		filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
+		selection := domain.DetectedSelection{ChampionID: 145, Position: domain.ADC}
+		recommendation, err := service.recommendMatchup(context.Background(), "t", filters, selection, SyncRequest{
+			ApplyRunes:  true,
+			ApplySpells: true,
+			ApplyItems:  true,
+		})
+		if err != nil {
+			t.Fatalf("recommendMatchup() error = %v", err)
+		}
+		if len(recommendation.runePage.SelectedPerkIDs) != 9 || len(recommendation.spellIDs) == 0 || len(recommendation.itemBlocks) == 0 {
+			t.Fatalf("recommendation = %+v, want all components", recommendation)
+		}
+	})
+}
+
+func TestMatchupItemSelectionOrderUnchanged(t *testing.T) {
+	t.Parallel()
+
+	stub := &coachlessStub{}
+	stub.itemStatsFn = func(_ context.Context, _ string, req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
+		switch {
+		case req.ItemType == 6:
+			return []domain.ItemStat{{ItemID: 1055, WPAOverall: 0.5, Occurrence: 3000}}, nil
+		case req.ItemType == 2:
+			return []domain.ItemStat{
+				{ItemID: 3006, WPAOverall: 0.9, Occurrence: 9000},
+				{ItemID: 3047, WPAOverall: 0.5, Occurrence: 3000},
+			}, nil
+		case req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{1}):
+			return []domain.ItemStat{{ItemID: 6672, WPAOverall: 0.6, Occurrence: 3000}}, nil
+		case req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{2}):
+			return []domain.ItemStat{
+				{ItemID: 3006, WPAOverall: 0.9, Occurrence: 9000},
+				{ItemID: 3031, WPAOverall: 0.6, Occurrence: 3000},
+			}, nil
+		case req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{3}):
+			return []domain.ItemStat{{ItemID: 3036, WPAOverall: 0.5, Occurrence: 3000}}, nil
+		case req.ItemType == 1 && slices.Equal(req.ItemSlots, []int{4, 5, 6}):
+			return []domain.ItemStat{{ItemID: 3116, WPAOverall: 0.5, Occurrence: 3000}}, nil
+		default:
+			return nil, fmt.Errorf("unexpected item request: %+v", req)
+		}
+	}
+
+	service := newMatchupService(stub)
+	filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
+	blocks, warnings, err := service.matchupItemBlocks(context.Background(), "t", filters, domain.ADC, nil)
+	if err != nil {
+		t.Fatalf("matchupItemBlocks() error = %v", err)
+	}
+	if len(warnings) != 0 {
+		t.Fatalf("warnings = %v, want none", warnings)
+	}
+	wantBlocks := []domain.ApplyItemSetBlock{
+		{Type: "Starter | Early Game", ItemIDs: []int{1055}},
+		{Type: "Core Build & Boots (In Order)", ItemIDs: []int{6672, 3006, 3047}},
+		{Type: "3rd Item", ItemIDs: []int{3036}},
+		{Type: "Late Game", ItemIDs: []int{3116}},
+	}
+	if !reflect.DeepEqual(blocks, wantBlocks) {
+		t.Fatalf("blocks = %+v, want %+v", blocks, wantBlocks)
+	}
+}
+
+func TestMatchupErrorIsDeterministic(t *testing.T) {
+	t.Parallel()
+
+	coachless := &coachlessStub{}
+	setValidMatchupStubs(coachless)
+
+	itemFailed := make(chan struct{})
+	previousItems := coachless.itemStatsFn
+	coachless.itemStatsFn = func(ctx context.Context, token string, req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
+		if req.ItemType == 6 {
+			close(itemFailed)
+			return nil, errors.New("starter unavailable")
+		}
+		return previousItems(ctx, token, req)
+	}
+	coachless.treeFn = func(ctx context.Context, token string, req domain.SecondaryTreePlaycountRequest) ([]domain.RuneTreePlaycount, error) {
+		select {
+		case <-itemFailed:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(stageBarrierGuard):
+			return nil, errors.New("timed out waiting for the higher-rank failure")
+		}
+		return nil, errors.New("secondary tree unavailable")
+	}
+
+	lcu := &lcuStub{detectedSelection: matchupSelection()}
+	svc, err := newTestService(coachless, lcu)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	got, err := svc.Sync(context.Background(), SyncRequest{
+		MatchupChampionIDs: []int{51},
+		ApplyRunes:         true,
+		ApplyItems:         true,
+		DryRun:             true,
+	})
+	if err != nil {
+		t.Fatalf("Sync() error = %v", err)
+	}
+	if got.RecommendationSource != RecommendationSourceGeneralFallback || got.MatchupChampionID != 51 {
+		t.Fatalf("recommendation = %q/%d, want general_fallback/51", got.RecommendationSource, got.MatchupChampionID)
+	}
+	if len(lcu.runePageCalls)+len(lcu.spellCalls)+len(lcu.itemSetCalls) != 0 {
+		t.Fatal("dry-run fallback must not write to the LCU")
+	}
+
+	fallbackWarning := ""
+	for _, warning := range got.Warnings {
+		if strings.HasPrefix(warning, MatchupFallbackWarning) {
+			fallbackWarning = warning
+			break
+		}
+	}
+	if fallbackWarning == "" {
+		t.Fatalf("warnings = %v, want matchup fallback warning", got.Warnings)
+	}
+	if !strings.Contains(fallbackWarning, "matchup secondary tree stats: secondary tree unavailable") {
+		t.Fatalf("fallback warning = %q, want the lowest-rank secondary tree error", fallbackWarning)
+	}
+	if strings.Contains(fallbackWarning, "starter unavailable") || strings.Contains(fallbackWarning, "matchup item stats") {
+		t.Fatalf("fallback warning = %q, must not report the higher-rank item error", fallbackWarning)
+	}
+
+	coachless.mu.Lock()
+	itemCalls := slices.Clone(coachless.itemStatsCalls)
+	coachless.mu.Unlock()
+	for _, call := range itemCalls {
+		if slices.Equal(call.ItemSlots, []int{2}) || slices.Equal(call.ItemSlots, []int{3}) || slices.Equal(call.ItemSlots, []int{4, 5, 6}) {
+			t.Fatalf("item request after early failure = %+v, want higher-rank stages skipped", call)
+		}
+	}
+}
+
+func TestMatchupParentCancellation(t *testing.T) {
+	t.Parallel()
+
+	coachless := &coachlessStub{}
+	setValidMatchupStubs(coachless)
+	started := make(chan struct{})
+	coachless.keystoneFn = func(ctx context.Context, _ string, _ domain.KeystoneRequest) ([]domain.RuneStat, error) {
+		close(started)
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+
+	lcu := &lcuStub{detectedSelection: matchupSelection()}
+	svc, err := newTestService(coachless, lcu)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	type outcome struct {
+		result SyncResult
+		err    error
+	}
+	done := make(chan outcome, 1)
+	go func() {
+		result, err := svc.Sync(ctx, SyncRequest{
+			MatchupChampionIDs: []int{51},
+			ApplyRunes:         true,
+		})
+		done <- outcome{result: result, err: err}
+	}()
+
+	select {
+	case <-started:
+	case <-time.After(stageBarrierGuard):
+		cancel()
+		t.Fatal("matchup statistics call did not start")
+	}
+	cancel()
+
+	select {
+	case got := <-done:
+		if !errors.Is(got.err, context.Canceled) {
+			t.Fatalf("Sync() error = %v, want context.Canceled", got.err)
+		}
+		if got.result.RecommendationSource != RecommendationSourceMatchup || got.result.MatchupChampionID != 51 {
+			t.Fatalf("result = %+v, want matchup/51 without fallback", got.result)
+		}
+		if len(lcu.runePageCalls)+len(lcu.spellCalls)+len(lcu.itemSetCalls) != 0 {
+			t.Fatal("no LCU writes should happen after parent cancellation")
+		}
+	case <-time.After(stageBarrierGuard):
+		t.Fatal("Sync did not return after parent cancellation")
+	}
+
+	coachless.mu.Lock()
+	buildsReq := coachless.buildsReq
+	coachless.mu.Unlock()
+	if buildsReq != nil {
+		t.Fatal("general fallback build must not be requested after parent cancellation")
+	}
+}
+
+func TestMatchupConcurrencyLimit(t *testing.T) {
+	t.Parallel()
+
+	stub := &coachlessStub{}
+	setValidMatchupStubs(stub)
+
+	var (
+		mu     sync.Mutex
+		active int
+		peak   int
+	)
+	hold := func() {
+		mu.Lock()
+		active++
+		if active > peak {
+			peak = active
+		}
+		mu.Unlock()
+		time.Sleep(50 * time.Millisecond)
+		mu.Lock()
+		active--
+		mu.Unlock()
+	}
+
+	previousKeystone := stub.keystoneFn
+	stub.keystoneFn = func(ctx context.Context, token string, req domain.KeystoneRequest) ([]domain.RuneStat, error) {
+		hold()
+		return previousKeystone(ctx, token, req)
+	}
+	previousSpells := stub.spellStatsFn
+	stub.spellStatsFn = func(ctx context.Context, token string, req domain.SummonerSpellStatsRequest) ([]domain.SummonerSpellStat, error) {
+		hold()
+		return previousSpells(ctx, token, req)
+	}
+	previousItems := stub.itemStatsFn
+	stub.itemStatsFn = func(ctx context.Context, token string, req domain.ItemStatsRequest) ([]domain.ItemStat, error) {
+		hold()
+		return previousItems(ctx, token, req)
+	}
+
+	service := newMatchupService(stub)
+	filters := domain.CommonFilters{ChampionIDs: []int{145}, MatchupChampionIDs: []int{51}, Role: 3}
+	selection := domain.DetectedSelection{ChampionID: 145, Position: domain.ADC}
+	if _, err := service.recommendMatchup(context.Background(), "t", filters, selection, SyncRequest{
+		ApplyRunes:  true,
+		ApplySpells: true,
+		ApplyItems:  true,
+	}); err != nil {
+		t.Fatalf("recommendMatchup() error = %v", err)
+	}
+
+	mu.Lock()
+	got := peak
+	mu.Unlock()
+	if got != matchupRequestLimit {
+		t.Fatalf("peak concurrent Coachless calls = %d, want %d", got, matchupRequestLimit)
 	}
 }
